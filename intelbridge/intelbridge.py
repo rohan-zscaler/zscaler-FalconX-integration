@@ -168,7 +168,7 @@ class IntelBridge():
             sys.exit(1 if degraded else 0)
 
         logging.info(f"Looping enabled. Sleeping for 12 hours...Next update:{next_hour()}.\n")
-        time.sleep(1000)#*60*12)
+        time.sleep(60 * 60 * 12)
         return deleted, loop + 1
 
 
