@@ -77,3 +77,42 @@ Everything below was observed on that tenant. Where something is inferred rather
 
 - URL quota: 25,000 custom URLs (24,988 remaining before the probes).
 - No "CrowdStrike" category existed before testing.
+
+## Baseline: current fork code (`model-chunk-keyerror-fix` @ `3d6dbf1`), `limit=1000`
+
+The "CrowdStrike" category was pre-created with the integration's seed URL, because the code's own create call returns 400 (see above).
+An observer session (`scripts/observe.py`) polled `/status` and the category's URL count throughout. It never logged out mid-run.
+
+| | Run 1 (empty category) | Run 2 (category holds run 1's URLs) |
+|---|---|---|
+| Exit / wall time | 0 / 12m 20s | 0 / 13m 38s |
+| Falcon pulled → prepared | 1000 → 1000 (the filter rejected none) | 1000 → 1000 |
+| `/urlLookup` sent → received | 1000 → **958** (ZIA deduplicated the copies the current normalization created; this is the "33/32/41 missing URLs") | 1000 → **940** |
+| Skipped: already flagged by Zscaler | 472 | 468 |
+| PUT attempted / acknowledged | 486 / 486 | 472 / 472 |
+| Distinct URLs in category afterwards | 453 (+ seed) | 436 (+1) |
+| Proactive re-logins | 2 | 2 |
+| Time in lookups (60 s sleep per chunk) | 10m 25s | 10m 20s |
+| Errors (401/403/409/412/429/400/406) | none | none |
+
+**Run 2 activation timeline (observer, UTC):**
+
+```
+20:23:33  PENDING   category 364   <- REMOVE phase starts (removes all old URLs)
+20:24:52  PENDING   category   1   <- REMOVE done: the category is empty
+20:25:03  PENDING   category  93   <- ADD phase starts
+20:26:09  ACTIVE    category 357   <- ACTIVATED MID-ADD, before save_changes()
+20:26:21  PENDING   category 437   <- ADD finishes
+20:26:42  ACTIVE    category 437   <- save_changes() activation
+```
+
+**The protection gap is real and timing-dependent.**
+- At 20:26:09 something other than `save_changes()` activated the tenant while only 357 of 437 new URLs were in place. Every URL from `old ∩ new` that hadn't been re-added yet was live-unprotected until the next activation.
+- Had the same activation landed 80 s earlier, during the REMOVE phase, the live category would have been empty.
+- **Likely trigger:** the expiry of a session the code abandoned at its 240 s proactive refresh. That session was last used at about 20:20:18, and 5m50s later the activation came, which matches the 300 s idle timeout plus sweep delay.
+- **Still unconfirmed:** that session had made no changes itself. The `expiry` probe showed that an expiring session does not activate its *own* changes. The confirmation probe below tests whether the expiry of a change-free session activates *other* sessions' changes.
+- **At production scale the gap would be hours, not seconds.** With 275k URLs the REMOVE and ADD phases are hours long, so this is a near-certainty.
+
+**Other confirmations:**
+- **`urls[1:]` is order-dependent.** REMOVE left exactly 1 URL behind (count 1), and storage order is not insertion order, so the URL kept may not be the seed.
+- **Session handling held up at this size.** The 240 s proactive refresh worked; no 401 was seen. The cost: 4 sign-ins per run and abandoned sessions that trigger activations.
