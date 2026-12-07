@@ -155,3 +155,20 @@ These lower the confidence of some rows above. None of them changes the design, 
   - Whether REMOVE validates URLs was not tested.
 - **Lookup rate.** The burst test used 12 one-URL calls. It says nothing about the documented 400/hr cap or 100-URL payloads.
 - **Skip rate.** The Zscaler-flagged skip rate was **about 49%** of looked-up URLs (472/958, 468/940), not "a third".
+
+## Closing probe batch (`probe_batch2.py`, full error bodies)
+
+| Question | Observed |
+|---|---|
+| 400 with 3 bad URLs of the "Invalid urls" type | Names **all 3**, comma-separated inside `[...]`. Match only after JSON-decoding the body: a backslash comes back JSON-escaped. A 1,100-character URL is echoed in full (message of 1,206 characters). |
+| Mixed failure types (entity + 2 "Invalid urls" types) | Returns **only** `URLs must not contain HTML content` and names nothing. The entity error masks the others, so a chunk that returns it must be bisected. |
+| Does REMOVE validate? | **Yes.** `REMOVE_FROM_LIST` of an absent URL with a scheme, an entity or a backslash → 400, the same messages as ADD. An absent valid URL → 200. Entries that today's validator would reject can't be removed by action-PUT. |
+| Full-replace PUT (no `action`, full `urls` list) | **Works as a removal fallback.** `[seed, keep, drop]` → PUT `[seed, keep]` → `drop` removed (200). Not tested: whether it re-validates existing invalid entries, since none can be created now. |
+| ADD/REMOVE into a 20K category | 100 URLs: ADD 3.9 s, REMOVE 3.2 s. 1,000 URLs: ADD 6.0 s, REMOVE 4.8 s. 5,000 URLs: REMOVE 14.2 s. **Every response echoes the whole category** (about 650 KB at 20K). |
+| Over quota | **403** `{"code":"INVALID_OPERATION","message":"Exceeded the overall url limit of 25000. With the addition of 5000 new urls, the url count would become 25451."}`. The quota is enforced on the whole PUT. A 403 is **not** necessarily a session-ended signal, so session handling must not re-authenticate on any 403. |
+| Lowercase entries | Stored as sent, and removable by the same form. |
+
+**Design consequences:**
+- **Chunks of about 1,000.** That's about 6 s per PUT at 20K. The response echo grows with category size, so the chunk size stays adaptive.
+- **Quota handling.** Parse a 403 `INVALID_OPERATION` "Exceeded the overall url limit" as quota-full: stop adding, don't retry. Pre-compute the budget from `urlQuota` so it never happens.
+- **Error handling by type.** For "Invalid urls", JSON-decode and split the names; drop only names that exactly match URLs in the chunk. For "HTML content" or 406, bisect.
