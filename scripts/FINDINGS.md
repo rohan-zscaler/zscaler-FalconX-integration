@@ -116,3 +116,25 @@ An observer session (`scripts/observe.py`) polled `/status` and the category's U
 **Other confirmations:**
 - **`urls[1:]` is order-dependent.** REMOVE left exactly 1 URL behind (count 1), and storage order is not insertion order, so the URL kept may not be the seed.
 - **Session handling held up at this size.** The 240 s proactive refresh worked; no 401 was seen. The cost: 4 sign-ins per run and abandoned sessions that trigger activations.
+
+## Adversarial checks (2026-12-07, after the baseline)
+
+| Question | Observed |
+|---|---|
+| Falcon churn (high-confidence URL, `_marker`/`last_updated` within window) | 12 h: **2,363**, 24 h: 4,898, 7 d: 15,146, 30 d: 50,339 (out of 1,914,538 total). In a newest-N window, a 12 h cycle replaces about 24% at `limit`=10K, about 9% at 25K and about 1% at 275K. |
+| Large category read | 20,001-URL category: `GET /urlCategories/{id}` returned all 20,001 (778 KB, 0.8 s). `/urlCategories/lite` 35 KB, 0.4 s. The current code's `customOnly` listing is 800 KB and takes 4.3 s. |
+| Can `/urlLookup` verify custom-category matching? | **No.** It returns only Zscaler-database classifications, never custom-category membership. For URLs with a port it returns no `urlClassifications` at all. Matching semantics can't be verified through the API. |
+| Docs on ports and paths ([URL Format Guidelines](https://help.zscaler.com/zia/url-format-guidelines)) | Ports are allowed (`safemarch.com:10443`). A host entry matches every path under it. Entries "must be lowercase". **Firewall rules use only the host portion and ignore paths.** |
+
+**Quota cost of normalization granularity** (the same 2,000 indicators; 1,076 have IP-literal hosts):
+
+| Granularity | Distinct entries |
+|---|---|
+| Current code (port present → host only) | 1,276 |
+| Exact `host[:port]/path?query` (the first proposal) | **1,975 (+55%)** |
+| Exact, port dropped | 1,846 |
+| **IP literal → bare IP; domain → `host/path?query`** | **1,222** |
+| IP literal → `ip:port`; domain → `host/path?query` | 1,329 |
+| Host only, everything | 711 |
+
+Exact-URL fidelity costs 55% more quota than today. It also blocks *less* for IP C2 infrastructure: each `ip:port/?a=a64…` variant blocks only itself, while a bare-IP entry blocks the whole server.
