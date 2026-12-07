@@ -2,15 +2,17 @@
 zscaler.py
 Methods for working with relevant Zscaler API endpoints
 """
+import collections
 import logging
 import configparser
+import re
 import requests
 import time
 import json
 import math
 from urllib.parse import urlsplit
 from auth.auth import zs_auth, zs_logout
-from util.util import (increment, load_http_settings, log_http_error, listSplit,
+from util.util import (increment, load_http_settings, log_http_error,
                        retry_after_seconds, wait_before_retry, write_data, write_rejected)
 
 
@@ -62,6 +64,23 @@ def _lookup_interval(section):
 
 
 LOOKUP_INTERVAL_SECONDS = _lookup_interval(zs_config)
+# URLs per PUT /urlCategories (unchanged from before). Every PUT echoes the whole
+# category back, so fewer, larger PUTs also mean less data. A 400 that names
+# its offenders costs one extra PUT; one that doesn't is found by halving, in
+# about 13 steps per offender at this size.
+PUT_CHUNK_SIZE = 5000
+# Per-run budget for PUTs that ZIA refuses without naming the URL (400 "URLs must
+# not contain HTML content", any unrecognized 400, or a 406 from the API
+# firewall). Past it, a failing chunk is set aside whole and counted as
+# "unisolated"; etl_loop then treats the run as degraded. 406s have a smaller
+# budget because each one resends script-like content to the firewall.
+MAX_UNNAMED_REJECTIONS = 400
+MAX_WAF_REJECTIONS = 10
+# ZIA allows about one urlCategories write per second per admin.
+PUT_INTERVAL_SECONDS = 1
+INVALID_URLS_RE = re.compile(r"^Invalid urls \[(.*)\]$", re.DOTALL)
+QUOTA_FULL_RE = re.compile(r"url limit of (\d+)\. With the addition of (\d+) new urls, "
+                           r"the url count would become (\d+)")
 
 
 def _path(url):
@@ -319,7 +338,7 @@ def push_indicators(token, category, indicators, deleted):
     category - Entity ID of Zscaler URL Category
     indicators - list of indicators to be pushed
     deleted - boolean for new or deleted indicators
-    returns: (results of push, current Zscaler API Auth token)
+    returns: (counts from put_chunks, current Zscaler API Auth token)
     """
     action = "ADD_TO_LIST" if not deleted else "REMOVE_FROM_LIST"
     url = f"{zs_hostname}/api/v1/urlCategories/{category}?action={action}"
@@ -327,46 +346,163 @@ def push_indicators(token, category, indicators, deleted):
                'cache-control': "no-cache",
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
                'cookie': "JSESSIONID=" + str(token)}
-    progress = [0, 0, len(indicators), "Posting URLs in indicator chunk"]
+    progress = [0, 0, math.ceil(len(indicators['urls']) / PUT_CHUNK_SIZE), "Posting URLs in indicator chunk"]
     print(f"{'='*22 if deleted else '='*22}"
           f"{'Removing Old' if deleted else 'Posting New'}* URL's"
           f"{'='*21 if deleted else '='*22}")
-    results, token = put_chunks(indicators, url, headers, progress, token)
+    counts, token = put_chunks(indicators, url, headers, progress, token)
     print(f"{'='*29}DONE{'='*29}")
     if data_log == 1:
         write_data(indicators, deleted)
-    return results, token
+    return counts, token
+
+def _error_message(response):
+    """The "message" of a ZIA JSON error body, or the raw body text."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text or ""
+    if isinstance(body, dict):
+        return str(body.get("message", ""))
+    return response.text or ""
+
+
+def _named_invalid_urls(message, chunk):
+    """The URLs of `chunk` that a 400 "Invalid urls [a, b, ...]" message names.
+
+    ZIA lists the offenders comma-separated inside the brackets. A URL counts as
+    named only if it appears there whole, between separators. Longer URLs are
+    matched first and their text removed, so a URL that itself contains ", "
+    can't make a shorter URL look named. If nothing matches, the caller falls
+    back to halving the chunk.
+    """
+    match = INVALID_URLS_RE.match(message.strip())
+    if not match:
+        return []
+    remaining = ", " + match.group(1) + ", "
+    named = []
+    for u in sorted(set(chunk), key=len, reverse=True):
+        token = ", " + u + ", "
+        if token in remaining:
+            named.append(u)
+            remaining = remaining.replace(token, ", ", 1)
+    return named
+
+
+def _quota_room(message):
+    """How many more URLs fit, from a 403 "Exceeded the overall url limit" message, or None."""
+    match = QUOTA_FULL_RE.search(message)
+    if not match:
+        return None
+    limit, adding, would_be = (int(g) for g in match.groups())
+    return max(0, limit - (would_be - adding))
+
 
 def put_chunks(indicators, url, headers, progress, token):
     """Helper function for push_indicators that makes requests and tracks progress
-    indicators - list of indicators
-    url - Zscaler API URL
+
+    One URL that ZIA refuses fails the whole PUT, so a refused chunk is narrowed
+    down instead of dropped:
+    - 400 "Invalid urls [...]" names the offenders. They are set aside and the
+      rest of the chunk is sent again.
+    - 400 "URLs must not contain HTML content", any other 400, or a 406 from
+      the API firewall names nothing. The chunk is split in half and each half
+      sent, down to single URLs. Past the per-run budget, a failing chunk is set
+      aside whole and counted as "unisolated".
+    - 403 "Exceeded the overall url limit": the custom URL quota is full. The
+      URLs that still fit are sent; the rest are skipped and counted.
+    A PUT counts as accepted only with a 2xx and a JSON object body. Set-aside and
+    skipped URLs are written to the rejected log.
+
+    indicators - {'urls': [...]}
+    url - Zscaler API URL (with ?action=ADD_TO_LIST or ?action=REMOVE_FROM_LIST)
     headers - headers for HTTP request
     progress - progress object
     token - Zscaler API Auth token
-    returns: (results of push, current Zscaler API Auth token)
+    returns: ({'pushed', 'rejected', 'unisolated', 'quota_skipped': counts}, current token)
     """
-    results = []
-    indicators = indicators['urls']
-    partitions = math.ceil(len(indicators)/5000)
-    partitioned_indicators = listSplit(indicators, partitions)
-    for chunk in partitioned_indicators:
+    removing = "REMOVE_FROM_LIST" in url
+    urls = indicators['urls']
+    queue = collections.deque(urls[i:i + PUT_CHUNK_SIZE] for i in range(0, len(urls), PUT_CHUNK_SIZE))
+    counts = {'pushed': 0, 'rejected': 0, 'unisolated': 0, 'quota_skipped': 0}
+    unnamed_rejections = 0
+    waf_rejections = 0
+
+    def set_aside(rejected, why, unisolated=False):
+        counts['rejected'] += len(rejected)
+        if unisolated:
+            counts['unisolated'] += len(rejected)
+        verb = "could not remove (still in the category)" if removing else "rejected by ZIA"
+        logging.warning(f"[Zscaler API] Set aside {len(rejected)} URL(s), {verb}: {why}")
+        write_rejected(f"{verb}: {why}", rejected)
+
+    while queue:
+        chunk = queue.popleft()
         payload = {"customCategory": "true",
                    "superCategory": "USER_DEFINED",
                    "urls": chunk,
                    "configuredName": zs_url_category
         }
         response, token = _send("PUT", url, headers, token, data=json.dumps(payload))
-        try:
-            response.raise_for_status()
-        except requests.exceptions.HTTPError as err:
-            logging.info(f"[Zscaler API] Add new URLs error: {err}")
-            log_http_error(response)
-            raise
-        progress = increment(progress, len(chunk))
-        results.append(response.json())
-        time.sleep(1)
-    return results, token
+        time.sleep(PUT_INTERVAL_SECONDS)
+        status = response.status_code
+        if 200 <= status < 300:
+            try:
+                accepted = isinstance(response.json(), dict)
+            except ValueError:
+                accepted = False
+            if not accepted:
+                log_http_error(response)
+                raise RuntimeError(f"[Zscaler API] HTTP {status} from {_path(url)} without a JSON body; "
+                                   f"not counting it as accepted.")
+            counts['pushed'] += len(chunk)
+            progress = increment(progress, len(chunk))
+            continue
+        message = _error_message(response)
+        if status == 403 and not removing and _quota_room(message) is not None:
+            room = _quota_room(message)
+            if 0 < room < len(chunk):
+                logging.warning(f"[Zscaler API] The custom URL quota has room for {room} more URLs; "
+                                f"sending those and skipping the rest.")
+                rest = chunk[room:] + [u for c in queue for u in c]
+                queue.clear()
+                queue.append(chunk[:room])
+            else:
+                rest = chunk + [u for c in queue for u in c]
+                queue.clear()
+            counts['quota_skipped'] += len(rest)
+            logging.error(f"[Zscaler API] The custom URL quota is full ({message}). "
+                          f"Skipping {len(rest)} URLs.")
+            write_rejected("custom URL quota full", rest)
+            continue
+        if status == 400:
+            named = _named_invalid_urls(message, chunk)
+            if named:
+                set_aside(named, message[:200])
+                named = set(named)
+                rest = [u for u in chunk if u not in named]
+                if rest:
+                    queue.appendleft(rest)
+                continue
+        if status in (400, 406):
+            unnamed_rejections += 1
+            if status == 406:
+                waf_rejections += 1
+            exhausted = (unnamed_rejections > MAX_UNNAMED_REJECTIONS
+                         or (status == 406 and waf_rejections > MAX_WAF_REJECTIONS))
+            if len(chunk) == 1 or exhausted:
+                set_aside(chunk, f"HTTP {status} {message[:200]}", unisolated=len(chunk) > 1)
+                continue
+            half = len(chunk) // 2
+            queue.appendleft(chunk[half:])
+            queue.appendleft(chunk[:half])
+            continue
+        logging.info(f"[Zscaler API] Push URLs error: HTTP {status}")
+        log_http_error(response)
+        response.raise_for_status()
+        raise RuntimeError(f"[Zscaler API] Unexpected HTTP {status} from {_path(url)}")
+    return counts, token
+
 
 def save_changes(token):
     """Posts to Zscaler API to activate changes made in current etl_loop
