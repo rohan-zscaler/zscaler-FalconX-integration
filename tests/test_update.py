@@ -141,3 +141,29 @@ def test_a_degraded_run_exits_non_zero(monkeypatch, degraded, code):
     with pytest.raises(SystemExit) as exit_info:
         ib.IntelBridge().etl_loop(None, "live", False, 1)
     assert exit_info.value.code == code
+
+
+def test_etl_loop_hands_the_token_from_lookup_to_update(monkeypatch):
+    monkeypatch.setattr(ib, "chron", 1)
+    seen = {}
+    monkeypatch.setattr(ib, "validate_category", lambda token: ({"id": "CUSTOM_01", "content": {"urls": []}}, "after-validate"))
+    monkeypatch.setattr(ib.IntelBridge, "pull", lambda self, falcon, deleted: ["url_a.example.com"])
+    monkeypatch.setattr(ib.IntelBridge, "prepare",
+                        lambda self, token, indicators: (seen.setdefault("prepare", token), ({"urls": ["a.example.com"]}, 0, "after-lookup"))[1])
+
+    def update(self, token, *rest):
+        seen["update"] = token
+        return {"pushed": 1, "rejected": 0, "quota_skipped": 0}, None, []
+    monkeypatch.setattr(ib.IntelBridge, "update", update)
+    with pytest.raises(SystemExit):
+        ib.IntelBridge().etl_loop(None, "initial", False, 1)
+    assert seen == {"prepare": "after-validate", "update": "after-lookup"}
+
+
+@responses.activate
+def test_validate_category_excludes_the_seed_wherever_zia_lists_it():
+    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories?customOnly=true",
+                  json=[{"id": "CUSTOM_01", "configuredName": "CrowdStrike", "dbCategorizedUrls": [],
+                         "urls": ["first.example.com", zs.SEED_URL, "third.example.com"]}])
+    category, _ = zs.validate_category("live")
+    assert category["content"]["urls"] == ["first.example.com", "third.example.com"]

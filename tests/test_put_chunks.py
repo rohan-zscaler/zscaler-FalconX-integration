@@ -134,3 +134,13 @@ def test_quota_room_parsing():
            "the url count would become 25451.")
     assert zs._quota_room(msg) == 4549
     assert zs._quota_room("something else") is None
+
+
+def test_halving_uses_the_whole_unnamed_budget_before_giving_up(monkeypatch):
+    # One offender among 8 URLs needs 4 unnamed rejections (8, 4, 2, 1 URLs).
+    # With a budget of 3 the last split still happens, so the offender is isolated.
+    monkeypatch.setattr(zs, "PUT_CHUNK_SIZE", 8)
+    monkeypatch.setattr(zs, "MAX_UNNAMED_REJECTIONS", 3)
+    fake = FakeZia()
+    counts = push(good(7) + ["e.example.com/&amp;"], fake)
+    assert counts == {"pushed": 7, "rejected": 1, "unisolated": 0, "quota_skipped": 0}
