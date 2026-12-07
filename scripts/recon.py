@@ -16,7 +16,7 @@ Falcon side:
     that matter to ZIA's validator.
   - Saves the raw IDs as a local corpus in scripts/out/ (git-excluded).
 
-ZIA side, in legacy and/or OneAPI mode:
+ZIA side, with the configured auth method (or --auth legacy|zidentity|both):
   - Reads /status, /urlCategories/urlQuota, /advancedSettings (session
     timeout), /urlCategories/lite, the target category and the full
     custom-category listing that the integration uses today. Records timings,
@@ -347,31 +347,32 @@ def zia_recon(mode: str, category: str) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--confirm-host", action="append", default=[], help="host the operator approved")
+    parser.add_argument("--config", help="config.ini to read (default: run/config.ini, then config.ini)")
+    parser.add_argument("--auth", choices=("configured", "legacy", "zidentity", "both"), default="configured",
+                        help="ZIA auth method(s) to check (default: [ZSCALER] auth_method)")
     parser.add_argument("--falcon-limit", type=int, default=10000)
     parser.add_argument("--type", default="url", help="Falcon indicator type (default url)")
     parser.add_argument("--category", default="CrowdStrike")
     parser.add_argument("--skip-falcon", action="store_true")
-    parser.add_argument("--skip-legacy", action="store_true")
-    parser.add_argument("--skip-oneapi", action="store_true")
     args = parser.parse_args()
 
-    c.load_credentials()
+    config_path = c.load_credentials(args.config)
+    print(f"Config: {config_path}   [ZSCALER] auth_method = {c.auth_method()}")
+    methods = {"configured": [c.auth_method()], "both": list(c.AUTH_METHODS)}.get(args.auth, [args.auth])
     plan: dict[str, bool] = {}
     targets: dict[str, str] = {}
-    needs = {
-        "falcon": ("FALCON_CLIENT_ID", "FALCON_CLIENT_SECRET"),
-        "legacy": ("ZIA_HOST", "ZIA_USERNAME", "ZIA_PASSWORD", "ZIA_API_KEY"),
-        "oneapi": ("ZIA_ONEAPI_CLIENT_ID", "ZIA_ONEAPI_CLIENT_SECRET", "ZIA_ONEAPI_VANITY"),
-    }
-    for part, skip in (("falcon", args.skip_falcon), ("legacy", args.skip_legacy),
-                       ("oneapi", args.skip_oneapi)):
-        gaps = c.missing(*needs[part])
-        plan[part] = not skip and not gaps
-        if not skip and gaps:
-            print(f"[{part}] skipped: not configured ({', '.join(gaps)} empty)")
+    gaps = c.missing(*c.FALCON_REQUIRED)
+    plan["falcon"] = not args.skip_falcon and not gaps
+    if not args.skip_falcon and gaps:
+        print(f"[falcon] skipped: {', '.join(gaps)} empty")
+    for mode in c.AUTH_METHODS:
+        gaps = c.missing(*c.AUTH_REQUIRED[mode])
+        plan[mode] = mode in methods and not gaps
+        if mode in methods and gaps:
+            print(f"[{mode}] skipped: {', '.join(gaps)} empty")
     if plan["falcon"]:
         targets["Falcon API"] = c.host_of(c.env("FALCON_BASE_URL", "https://api.crowdstrike.com"))
-    for mode in ("legacy", "oneapi"):
+    for mode in c.AUTH_METHODS:
         if plan[mode]:
             targets.update(c.ZiaClient(mode).hosts())
     if not targets:
@@ -379,11 +380,12 @@ def main() -> int:
         return 1
     c.confirm_hosts(targets, args.confirm_host)
 
-    report: dict[str, Any] = {"started": c.utc_now(), "targets": targets}
+    report: dict[str, Any] = {"started": c.utc_now(), "targets": targets,
+                              "configured_auth_method": c.auth_method()}
     if plan["falcon"]:
         print("\n[falcon] pulling indicators (current pagination, then verbatim Next-Page) ...")
         report["falcon"] = falcon_recon(args.falcon_limit, args.type)
-    for mode in ("legacy", "oneapi"):
+    for mode in c.AUTH_METHODS:
         if plan[mode]:
             print(f"\n[{mode}] read-only ZIA pass ...")
             try:
@@ -416,7 +418,7 @@ def print_summary(r: dict[str, Any]) -> None:
               f" unparseable={n['draft_unparseable']}")
         print(f"  features: {n['features']}")
         print(f"  length max={n['length_max']} p99={n['length_p99']}  corpus: {f['corpus_file']}")
-    for mode in ("legacy", "oneapi"):
+    for mode in c.AUTH_METHODS:
         z = r.get(mode)
         if not z:
             continue
@@ -426,7 +428,7 @@ def print_summary(r: dict[str, Any]) -> None:
             continue
         login = z["login"]
         print(f"  login: HTTP {login['status']} in {login['elapsed_s']}s"
-              + (f"  expires_in={login.get('expires_in')}" if mode == "oneapi" else "")
+              + (f"  expires_in={login.get('expires_in')}" if mode == "zidentity" else "")
               + (f"  set-cookie={login.get('set_cookie')}" if mode == "legacy" else "")
               + (f"  body={login.get('body')}" if login["status"] != 200 else ""))
         if login["status"] != 200:

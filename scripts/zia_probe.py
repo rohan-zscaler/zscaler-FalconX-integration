@@ -11,7 +11,7 @@ the local Falcon corpus.
 Probes (one per run; each needs its own approval):
   session      Is the legacy session timeout idle-based or absolute, and what
                does a dead session return? Read-only: GET /status only.
-  token        OneAPI: how long a bearer token lasts, and what expiry returns.
+  token        zidentity: how long a bearer token lasts, and what expiry returns.
                Read-only.
   concurrency  Can one admin hold N legacy sessions at once? Read-only.
   create       Category creation: the integration's payload (issue #40)
@@ -30,7 +30,10 @@ Probes (one per run; each needs its own approval):
 Credentials are read from config.ini at the repo root (see scripts/_common.py).
 
 Usage (from the repo root):
-  .venv/bin/python scripts/zia_probe.py <probe> [--mode legacy|oneapi] --confirm-host <host> ...
+  .venv/bin/python scripts/zia_probe.py <probe> [--auth legacy|zidentity] --confirm-host <host> ...
+
+--auth defaults to [ZSCALER] auth_method. session, concurrency and editlock are
+legacy-only; token is zidentity-only.
 """
 import argparse
 import collections
@@ -123,7 +126,7 @@ def fresh(z: c.ZiaClient, max_age: float = 200) -> c.ZiaClient:
     Legacy: logs out the old session (ZIA activates its pending changes, which
     only ever touch ProbeTest categories) and logs in a new one.
     """
-    if z.mode == "oneapi":
+    if z.mode == "zidentity":
         max_age = 0.8 * (z.expires_in or 3600)
     if z.authenticated_at is not None and time.monotonic() - z.authenticated_at < max_age:
         return z
@@ -249,8 +252,8 @@ def probe_session(args) -> dict[str, Any]:
 
 
 def probe_token(args) -> dict[str, Any]:
-    """Hold one OneAPI token and GET /status every 60 s until it stops working."""
-    z = c.ZiaClient("oneapi")
+    """Hold one ZIdentity token and GET /status every 60 s until it stops working."""
+    z = c.ZiaClient("zidentity")
     info = z.login()
     expires = int(info.get("expires_in") or 3600)
     t0 = time.monotonic()
@@ -314,13 +317,13 @@ def probe_activation(args) -> dict[str, Any]:
         steps.append(kw)
         print(f"  {name}: {kw}")
 
-    if args.mode == "oneapi":
-        z = c.ZiaClient("oneapi")
+    if args.mode == "zidentity":
+        z = c.ZiaClient("zidentity")
         z.login()
         step("status_initial", status=status(z)[1])
-        z, cat = ensure_probe_category(z, "activation-oneapi")
+        z, cat = ensure_probe_category(z, "activation-zidentity")
         step("after_create", status=status(z)[1])
-        put_urls(z, cat["id"], cat["configuredName"], ["oneapi-a.probe.example.com"], "ADD_TO_LIST")
+        put_urls(z, cat["id"], cat["configuredName"], ["zidentity-a.probe.example.com"], "ADD_TO_LIST")
         step("after_add", status=status(z)[1])
         for wait in (60, 300):
             time.sleep(wait)
@@ -584,7 +587,7 @@ def probe_cleanup(args) -> dict[str, Any]:
 
 
 PROBES = {
-    "session": (probe_session, "legacy"), "token": (probe_token, "oneapi"),
+    "session": (probe_session, "legacy"), "token": (probe_token, "zidentity"),
     "concurrency": (probe_concurrency, "legacy"), "create": (probe_create, None),
     "activation": (probe_activation, None), "validator": (probe_validator, None),
     "size": (probe_size, None), "rate": (probe_rate, None),
@@ -595,7 +598,9 @@ PROBES = {
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("probe", choices=sorted(PROBES))
-    parser.add_argument("--mode", choices=("legacy", "oneapi"), default="legacy")
+    parser.add_argument("--auth", dest="mode", choices=("configured",) + c.AUTH_METHODS,
+                        default="configured", help="ZIA auth method (default: [ZSCALER] auth_method)")
+    parser.add_argument("--config", help="config.ini to read (default: run/config.ini, then config.ini)")
     parser.add_argument("--confirm-host", action="append", default=[])
     parser.add_argument("--ttl", type=int, default=300, help="expected session timeout in seconds")
     parser.add_argument("--max-minutes", type=float, default=0, help="session probe horizon override")
@@ -609,14 +614,16 @@ def main() -> int:
     args = parser.parse_args()
 
     fn, forced_mode = PROBES[args.probe]
-    if forced_mode:
+    config_path = c.load_credentials(args.config)
+    if args.mode == "configured":
+        args.mode = c.auth_method()
+    if forced_mode and args.mode != forced_mode:
+        print(f"The {args.probe} probe only applies to {forced_mode} auth; using {forced_mode}.")
         args.mode = forced_mode
-    c.load_credentials()
-    needs = {"legacy": ("ZIA_HOST", "ZIA_USERNAME", "ZIA_PASSWORD", "ZIA_API_KEY"),
-             "oneapi": ("ZIA_ONEAPI_CLIENT_ID", "ZIA_ONEAPI_CLIENT_SECRET", "ZIA_ONEAPI_VANITY")}
-    gaps = c.missing(*needs[args.mode])
+    print(f"Config: {config_path}   auth method for this run: {args.mode}")
+    gaps = c.missing(*c.AUTH_REQUIRED[args.mode])
     if gaps:
-        print(f"{args.mode} is not configured: {', '.join(gaps)} empty")
+        print(f"{args.mode} auth is not configured: {', '.join(gaps)} empty")
         return 1
     c.confirm_hosts(c.ZiaClient(args.mode).hosts(), args.confirm_host)
     print(f"\n[{args.probe} / {args.mode}] started {c.utc_now()}")
