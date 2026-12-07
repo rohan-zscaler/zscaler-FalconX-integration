@@ -92,3 +92,12 @@ def test_a_lookup_400_pushes_the_chunk_instead_of_dropping_it():
     responses.add(responses.POST, LOOKUP, status=400, json={"code": "INVALID_INPUT_ARGUMENT"})
     ingestable, _, _ = zs.look_up_indicators(["a.example.com", "b.example.com"], "live")
     assert ingestable == {"urls": ["a.example.com", "b.example.com"]}
+
+
+def test_urls_are_matched_the_way_lookup_echoes_them():
+    # Live /urlLookup returns technoseal.co for technoseal.co/ (trailing slash dropped).
+    sent = ["technoseal.co/", "Flagged.example.com/", "kept.example.com/a"]
+    modeled, skipped = zs.model_chunk([item("technoseal.co"), item("flagged.example.com", alert=True),
+                                       item("kept.example.com/a")], sent)
+    assert modeled == {"urls": ["technoseal.co", "kept.example.com/a"]}
+    assert skipped == 1  # the flagged URL is not pushed back as "missing"

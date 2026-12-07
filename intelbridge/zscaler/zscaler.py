@@ -208,7 +208,8 @@ def validate_category(token):
         for c in url_categories:
             if c['configuredName'] == zs_url_category:
                 logging.info(f"Validated URL category {zs_url_category}")
-                return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
+                return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls'],
+                                                 'has_seed': SEED_URL in c['urls']}}, token
     return create_catagory(token)
 
 def create_catagory(token):
@@ -238,7 +239,8 @@ def create_catagory(token):
         log_http_error(response)
         raise
     c = response.json()
-    return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
+    return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls'],
+                                     'has_seed': SEED_URL in c['urls']}}, token
 
 def split_indicators(indicators):
     """Splits a large list of indicators into chunks of 100 for URL lookup
@@ -247,6 +249,12 @@ def split_indicators(indicators):
     """
     chunks = [indicators[i:i + 100] for i in range(0, len(indicators), 100)]
     return chunks
+
+def _lookup_key(url):
+    """How /urlLookup echoes a URL back: lower-cased, without a trailing "/"
+    (observed live: technoseal.co/ comes back as technoseal.co)."""
+    return url.lower().rstrip("/")
+
 
 def model_chunk(chunk, sent=()):
     """Transforms a /urlLookup response into the URLs to push.
@@ -277,12 +285,12 @@ def model_chunk(chunk, sent=()):
         if not url:
             unparseable.append(str(item)[:200])
             continue
-        returned.add(url.lower())
+        returned.add(_lookup_key(url))
         if item.get('urlClassificationsWithSecurityAlert'):
             alert.append(url)
         else:
             modeled_urls.append(url)
-    missing = [u for u in dict.fromkeys(sent) if u.lower() not in returned]
+    missing = [u for u in dict.fromkeys(sent) if _lookup_key(u) not in returned]
     if missing:
         logging.info(f"[Zscaler API] {len(missing)} URL(s) missing from the /urlLookup response; pushing them.")
         modeled_urls += missing
