@@ -180,6 +180,7 @@ class ZiaClient:
                                   "cache-control": "no-cache"})
         self.log: list[dict[str, Any]] = []
         self.authenticated_at: Optional[float] = None
+        self.expires_in: Optional[int] = None
         if mode == "legacy":
             self.base = env("ZIA_HOST").rstrip("/") + "/api/v1"
         else:
@@ -246,6 +247,7 @@ class ZiaClient:
             if resp.ok:
                 body = resp.json()
                 self.http.headers["Authorization"] = f"Bearer {body['access_token']}"
+                self.expires_in = int(body.get("expires_in") or 3600)
                 extra = {"expires_in": body.get("expires_in"), "token_type": body.get("token_type"),
                          "scope": body.get("scope"), "body_keys": sorted(body)}
             info = self._record(resp, started, "POST oauth2/v1/token", **extra)
