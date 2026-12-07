@@ -32,6 +32,11 @@ config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 chron_config = config['CHRON']
 chron = int(chron_config['disable_loop'])
+# The previous indicators are removed only if the new set is at least this
+# fraction of the current category. A much smaller set usually means the Falcon
+# pull or the lookup came back short, and removing on that basis would leave the
+# tenant unprotected. Below it, the new indicators are added and nothing is removed.
+MIN_REPLACEMENT_RATIO = 0.5
 class IntelBridge():
     def __init__(self):
         """Initializes the class and saves start time
@@ -64,26 +69,61 @@ class IntelBridge():
     
     def update(self, token, content, category, ingestable, deleted):
         """Handles updating the URL Category content
+
+        Replaces the category's previous indicators with the new ones, then
+        activates. The category is never left emptier than the data justifies:
+        - No new indicators: nothing is removed and nothing is activated.
+        - New set below MIN_REPLACEMENT_RATIO of the current category: the new
+          indicators are added and the previous ones are kept.
+        - Chunks set aside whole because the rejection budget ran out (see
+          zscaler.put_chunks): the removed indicators are added back before
+          activating.
+        Each of these, a full URL quota, and indicators that could not be removed
+        mark the run as degraded.
+
         token - Zscaler API Auth token
-        category - Name of Zscaler custom URL category from config.ini
+        category - Entity ID of the Zscaler custom URL category
         content - Current list of URLs to be removed
         ingestable - Indicator list formatted for Zscaler API ingestion
         deleted - Boolean for pulling new or deleted indicators
-        returns: N/A
+        returns: (counts for the added URLs or None, counts for the removed URLs or None,
+                  list of reasons the run is degraded)
         """
-        #remove last batch
-        if content['urls'] and len(content['urls']) > 0:
-            logging.info(f"""[Zscaler API] Safely removing previous indicators;
-                        [!!!] You are still protected during this phase;
-                        indicator refresh won't take effect until new indicators are pushed
-                        and changes are activated!""")
-            _, token = push_indicators(token, category, content, True)
+        previous = content['urls'] or []
+        new = ingestable['urls'] or []
+        degraded = []
+        if not new:
+            logging.error("No indicators to push. Leaving the category unchanged: nothing removed, "
+                          "nothing activated.")
+            return None, None, ["no indicators to push"]
+        replace = bool(previous)
+        if previous and len(set(new)) < MIN_REPLACEMENT_RATIO * len(set(previous)):
+            logging.warning(f"Only {len(set(new))} indicators to push, but the category holds "
+                            f"{len(set(previous))}. Adding them without removing the previous indicators.")
+            degraded.append("new indicator set much smaller than the category; previous indicators kept")
+            replace = False
+        removed = None
+        if replace:
+            logging.info("[Zscaler API] Removing previous indicators. They stay in force until the "
+                         "changes are activated at the end of this run, unless another session "
+                         "activates changes first.")
+            removed, token = push_indicators(token, category, content, True)
+            if removed['rejected']:
+                degraded.append(f"{removed['rejected']} previous indicators could not be removed")
         # push new content
         logging.info(f"[Zscaler API] Pushing new indicators")
-        _, token = push_indicators(token, category, ingestable, False)
+        added, token = push_indicators(token, category, ingestable, False)
+        if added['unisolated']:
+            degraded.append(f"{added['unisolated']} indicators set aside without finding the offending URL")
+            if removed and removed['pushed']:
+                logging.error("[Zscaler API] Some chunks were set aside whole. Adding the previous "
+                              "indicators back before activating.")
+                _, token = push_indicators(token, category, content, False)
+        if added['quota_skipped']:
+            degraded.append(f"{added['quota_skipped']} indicators skipped: custom URL quota full")
         # activate, in the same session that made the changes
         save_changes(token)
-        return
+        return added, removed, degraded
 
     def etl_loop(self, falcon, zs_token, deleted, loop):
         """Main runtime loop - pulls, prepares, and pushes new indicators
@@ -105,19 +145,27 @@ class IntelBridge():
         indicators = self.pull(falcon, deleted)
         ingestable, amount_rejected, zs_token = self.prepare(zs_token, indicators)
         # write_data(ingestable, deleted)
-        self.update(zs_token, content, category_name, ingestable, deleted)
+        added, removed, degraded = self.update(zs_token, content, category_name, ingestable, deleted)
         end = int(time.time())
         loop_delta = convert(end - start)
         total_delta = convert(end - self.start_time)
+        added = added or {'pushed': 0, 'rejected': 0, 'quota_skipped': 0}
+        # "attempted" is what was sent to ZIA; "pushed" is what ZIA accepted.
         logging.info(f"Finished loop {loop}! Time elapsed: {loop_delta};\n"
                      f"Total run time: {total_delta};\n"
-                     f"Indicators {'pushed' if not deleted else 'removed'}: {len(ingestable['urls'])};\n"
-                     f"Indicators rejected: {amount_rejected};\n")
+                     f"Indicators attempted: {len(ingestable['urls'])};\n"
+                     f"Indicators pushed: {added['pushed']};\n"
+                     f"Indicators rejected: {amount_rejected + added['rejected']};\n"
+                     f"Indicators skipped, URL quota full: {added['quota_skipped']};\n"
+                     f"Previous indicators removed: {removed['pushed'] if removed else 0};\n")
+        for reason in degraded:
+            logging.warning(f"Degraded run: {reason}. See logs/rejected_log/.")
 
 
         if(chron == 1):
             logging.info(f"Looping Disabled! Intel Bridge completed. Time elapsed: {loop_delta}")
-            sys.exit()
+            # Non-zero so cron or a scheduler can alert on a degraded run.
+            sys.exit(1 if degraded else 0)
 
         logging.info(f"Looping enabled. Sleeping for 12 hours...Next update:{next_hour()}.\n")
         time.sleep(1000)#*60*12)

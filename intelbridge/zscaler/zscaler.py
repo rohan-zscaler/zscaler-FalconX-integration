@@ -21,6 +21,9 @@ config.read('config.ini')
 zs_config = config['ZSCALER']
 zs_hostname = str(zs_config['hostname'])
 zs_url_category = "CrowdStrike"
+# The URL the category is created with. It stays in the category and is never
+# part of the content that a run removes.
+SEED_URL = "mine.ppxxmr.com"
 log_config = config['LOG']
 data_log = int(log_config['log_indicators'])
 # Timeouts and retry limits from the optional [HTTP] section of config.ini.
@@ -168,6 +171,12 @@ def _send(method, url, headers, token, **kwargs):
             continue
         return response, token
 
+def _without_seed(urls):
+    """The category's URLs except the seed. ZIA does not keep insertion order, so
+    the seed is not necessarily first (urls[1:] used to drop an arbitrary URL)."""
+    return [u for u in urls if u != SEED_URL]
+
+
 def refresh_token():
     """Refreshes Zscaler API Auth token
     returns: Zscaler API Auth token
@@ -199,7 +208,7 @@ def validate_category(token):
         for c in url_categories:
             if c['configuredName'] == zs_url_category:
                 logging.info(f"Validated URL category {zs_url_category}")
-                return {'id':c['id'], 'content':{'urls':c['urls'][1:], 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
+                return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
     return create_catagory(token)
 
 def create_catagory(token):
@@ -219,7 +228,7 @@ def create_catagory(token):
             "configuredName": zs_url_category,
             "customCategory": "true",
             "superCategory": "USER_DEFINED",
-            "urls": ["mine.ppxxmr.com"]
+            "urls": [SEED_URL]
         }
     response, token = _send("POST", url, headers, token, data=json.dumps(payload))
     try:
@@ -229,7 +238,7 @@ def create_catagory(token):
         log_http_error(response)
         raise
     c = response.json()
-    return {'id':c['id'], 'content':{'urls':c['urls'][1:], 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
+    return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls']}}, token
 
 def split_indicators(indicators):
     """Splits a large list of indicators into chunks of 100 for URL lookup
