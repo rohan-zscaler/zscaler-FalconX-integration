@@ -22,9 +22,11 @@ ZIA side, in legacy and/or OneAPI mode:
     custom-category listing that the integration uses today. Records timings,
     sizes and the shapes of the responses.
 
+Credentials are read from config.ini at the repo root (see scripts/_common.py).
+
 Usage (from the repo root):
-  python scripts/recon.py                      # lists the hosts, sends nothing
-  python scripts/recon.py --confirm-host <h> ...
+  .venv/bin/python scripts/recon.py                      # lists the hosts, sends nothing
+  .venv/bin/python scripts/recon.py --confirm-host <h> ...
 """
 import argparse
 import collections
@@ -353,7 +355,7 @@ def main() -> int:
     parser.add_argument("--skip-oneapi", action="store_true")
     args = parser.parse_args()
 
-    c.load_env()
+    c.load_credentials()
     plan: dict[str, bool] = {}
     targets: dict[str, str] = {}
     needs = {

@@ -2,12 +2,21 @@
 _common.py
 Shared helpers for the live recon and probe scripts in this directory.
 
-Credentials come from the environment, optionally loaded from
-.secrets/intelbridge.env (see intelbridge.env.example). Nothing in this module
-prints or records a credential, token or cookie value: responses are
-summarized by status, timing, size and rate-limit headers, and error bodies are
-scrubbed of every known secret before they are recorded.
+Credentials come from the integration's own config.ini at the repo root, the
+same file the integration reads in production:
+
+  [CROWDSTRIKE]     client, secret, base_url
+  [ZSCALER]         hostname, username, password, token
+  [ZSCALER_ONEAPI]  client_id, client_secret, vanity, and optionally cloud,
+                    token_url, api_base (the whole section is optional)
+
+An environment variable with the matching name below (for example
+ZIA_PASSWORD) overrides the config.ini value. Nothing in this module prints or
+records a credential, token or cookie value: responses are summarized by
+status, timing, size and rate-limit headers, and error bodies are scrubbed of
+every known secret before they are recorded.
 """
+import configparser
 import datetime
 import json
 import os
@@ -20,8 +29,25 @@ from urllib.parse import urlsplit
 import requests
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ENV_FILE = REPO / ".secrets" / "intelbridge.env"
+CONFIG_FILE = REPO / "config.ini"
 OUT_DIR = REPO / "scripts" / "out"
+# Variable name -> (config.ini section, key).
+CONFIG_KEYS = {
+    "FALCON_CLIENT_ID": ("CROWDSTRIKE", "client"),
+    "FALCON_CLIENT_SECRET": ("CROWDSTRIKE", "secret"),
+    "FALCON_BASE_URL": ("CROWDSTRIKE", "base_url"),
+    "ZIA_HOST": ("ZSCALER", "hostname"),
+    "ZIA_USERNAME": ("ZSCALER", "username"),
+    "ZIA_PASSWORD": ("ZSCALER", "password"),
+    "ZIA_API_KEY": ("ZSCALER", "token"),
+    "ZIA_ONEAPI_CLIENT_ID": ("ZSCALER_ONEAPI", "client_id"),
+    "ZIA_ONEAPI_CLIENT_SECRET": ("ZSCALER_ONEAPI", "client_secret"),
+    "ZIA_ONEAPI_VANITY": ("ZSCALER_ONEAPI", "vanity"),
+    "ZIA_ONEAPI_CLOUD": ("ZSCALER_ONEAPI", "cloud"),
+    "ZIA_ONEAPI_TOKEN_URL": ("ZSCALER_ONEAPI", "token_url"),
+    "ZIA_ONEAPI_API_BASE": ("ZSCALER_ONEAPI", "api_base"),
+}
+_values: dict[str, str] = {}
 USER_AGENT = "Zscaler-FalconX-Intel-Bridge-recon"
 TIMEOUT = (10, 180)
 
@@ -35,27 +61,27 @@ RATE_HEADERS = (
 )
 
 
-def load_env(path: pathlib.Path = ENV_FILE) -> None:
-    """Load KEY=value lines from the env file without overriding the environment.
+def load_credentials(path: pathlib.Path = CONFIG_FILE) -> None:
+    """Read credentials from config.ini, letting environment variables override.
 
     Args:
-        path: The env file; a missing file is not an error.
+        path: The config file; a missing file or section is not an error.
     """
-    if not path.exists():
-        return
-    for raw in path.read_text().splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key, value = key.strip(), value.strip()
-        if value and key not in os.environ:
-            os.environ[key] = value
+    # Default interpolation, exactly like the integration's own modules, so one
+    # config.ini means the same thing to both (a literal % must be written %%).
+    config = configparser.ConfigParser()
+    config.read(path)
+    for name, (section, key) in CONFIG_KEYS.items():
+        value = os.environ.get(name, "").strip()
+        if not value and config.has_option(section, key):
+            value = config.get(section, key).strip()
+        if value:
+            _values[name] = value
 
 
 def env(name: str, default: str = "") -> str:
-    """Return an environment variable, stripped, or ``default``."""
-    return os.environ.get(name, default).strip()
+    """Return a loaded credential or setting, or ``default`` when it is empty."""
+    return _values.get(name) or default
 
 
 def have(*names: str) -> bool:
@@ -64,8 +90,8 @@ def have(*names: str) -> bool:
 
 
 def missing(*names: str) -> list[str]:
-    """Names of the variables that are unset or empty."""
-    return [n for n in names if not env(n)]
+    """The config.ini locations (e.g. "[ZSCALER] password") of empty values."""
+    return [f"[{CONFIG_KEYS[n][0]}] {CONFIG_KEYS[n][1]}" for n in names if not env(n)]
 
 
 def scrub(text: str) -> str:

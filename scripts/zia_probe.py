@@ -27,8 +27,10 @@ Probes (one per run; each needs its own approval):
   editlock     Two sessions writing to the same category concurrently (409s).
   cleanup      Delete every ProbeTest-* category, activate, log out.
 
+Credentials are read from config.ini at the repo root (see scripts/_common.py).
+
 Usage (from the repo root):
-  python scripts/zia_probe.py <probe> [--mode legacy|oneapi] --confirm-host <host> ...
+  .venv/bin/python scripts/zia_probe.py <probe> [--mode legacy|oneapi] --confirm-host <host> ...
 """
 import argparse
 import collections
@@ -609,7 +611,7 @@ def main() -> int:
     fn, forced_mode = PROBES[args.probe]
     if forced_mode:
         args.mode = forced_mode
-    c.load_env()
+    c.load_credentials()
     needs = {"legacy": ("ZIA_HOST", "ZIA_USERNAME", "ZIA_PASSWORD", "ZIA_API_KEY"),
              "oneapi": ("ZIA_ONEAPI_CLIENT_ID", "ZIA_ONEAPI_CLIENT_SECRET", "ZIA_ONEAPI_VANITY")}
     gaps = c.missing(*needs[args.mode])
