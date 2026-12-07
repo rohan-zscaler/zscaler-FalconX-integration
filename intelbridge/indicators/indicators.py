@@ -13,7 +13,7 @@ from util.util import write_rejected
 
 import datetime
 import urllib
-config = configparser.ConfigParser()
+config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 cs_config = config['CROWDSTRIKE']
 cs_base_url = str(cs_config['base_url'])

@@ -14,7 +14,7 @@ from util.util import (increment, load_http_settings, log_http_error, listSplit,
                        retry_after_seconds, wait_before_retry, write_data, write_rejected)
 
 
-config = configparser.ConfigParser()
+config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 zs_config = config['ZSCALER']
 zs_hostname = str(zs_config['hostname'])

@@ -11,7 +11,7 @@ from util.util import load_http_settings, log_http_error
 from falconpy import APIHarness
 
 
-config = configparser.ConfigParser()
+config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 cs_config = config['CROWDSTRIKE']
 cs_client = str(cs_config['client'])

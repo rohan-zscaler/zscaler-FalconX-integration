@@ -28,7 +28,7 @@ from auth.auth import cs_auth
 from auth.auth import zs_auth
 from util.util import convert, next_hour
 
-config = configparser.ConfigParser()
+config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 chron_config = config['CHRON']
 chron = int(chron_config['disable_loop'])
