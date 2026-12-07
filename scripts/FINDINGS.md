@@ -193,3 +193,34 @@ Observer timeline for run B (UTC):
 22:07:45  ACTIVE   443   <- save_changes() activation (log 22:07:44): the only activation
 ```
 With no abandoned sessions, nothing activated mid-run. The remove-all-then-add design still leaves the category empty in the pending view for about 8 s here (hours at 275K); PR 1's diff sync removes that window.
+
+## Adversarial review of PR 0, and the rebuild (2026-12-07)
+
+Four independent reviewers attacked PR 0 v1 from four angles: code correctness, test adequacy, claims, and safety and behavior change.
+
+**What they found:**
+- **Two P0 regressions.** An empty Falcon result emptied and activated the category. Exhausting the rejection budget activated a depleted category.
+- **A prefilter that didn't match ZIA.** It over-blocked `onclick=` and `&act;`, missed `&#47b`, and had a dead `javascript:` rule.
+- **Retry and session faults.** 409 was bound to `max_retries`, 429 was unbounded, and sign-in was retried after a read timeout.
+- **A weak test suite.** 19 of 28 mutants survived, and the fake treated REMOVE as ADD.
+- **Overstated claims.** Examples: "runs > 5 min fail" (wrong; the timeout is idle-based and main stays busy) and "old code" (it was fork `3d6dbf1`, not upstream main).
+
+PR 0 was rebuilt (force-pushed as `fix/pr0-hotfixes`) with all of it fixed. 34 of 34 mutants are now killed.
+
+**New live facts from the closing probes and runs:**
+
+| Question | Observed |
+|---|---|
+| Do pending removals hold quota? | **No.** Removals free quota immediately, before activation (`probe_quota_pending.py`). |
+| Prefilter forms | 400 "HTML content": `&copy;2`, `&#47b` (numeric without `;`). 406: `?onload=`, `?onfocus=`, `?u=javascript:`. **Accepted:** `&act;`, `?a=1&b=2;c=3`, `?onclick=`, `?onmouseover=`, `?onsubmit=`, `?onabort=`, `?once=` (`probe_prefilter.py`). |
+| `/urlLookup` echo | Returns URLs **without the trailing "/"** (`technoseal.co/` → `technoseal.co`). Sent-vs-returned matching must normalize. |
+| Removing a category's last URL | 400 "At least 1 URL or keyword should be entered". The seed URL keeps a category non-empty; PR 0 v1 had removed it via `urls[1:]`. |
+| Next-Page `+` | Following Next-Page verbatim honored the filter on page 2: total dropped by exactly 1,000, all IDs `url_`. |
+
+**Acceptance of the rebuilt PR 0** (`7917405`):
+
+| Run | Result |
+|---|---|
+| A2 | One activation; the seed loss was isolated to 1 URL; exit 1 (degraded, correctly) |
+| B2 | Seed restored; 699 removed; 492 pushed (466 distinct); one activation; 2m 22s; exit 0 |
+| C | Empty pull: nothing removed or activated; exit 1; the category stayed 466/ACTIVE |
