@@ -24,7 +24,7 @@ SENSITIVE_HEADERS = frozenset({
 # JSON / form / query field names (lower-case) whose values must never be logged.
 SENSITIVE_FIELDS = frozenset({
     "password", "apikey", "api_key", "token", "access_token", "refresh_token",
-    "secret", "client_secret", "jsessionid",
+    "secret", "client_secret", "jsessionid", "username",
 })
 # Delay used when a 429 response has no usable Retry-After header.
 DEFAULT_RETRY_AFTER_SECONDS = 60
@@ -389,12 +389,15 @@ def write_data(entry, deleted):
     return    
 
 def write_rejected(message, entry):
-    """writes rejected URLs to a log file
-    """    
+    """Appends rejected URLs to the day's rejected-URL log.
+
+    Called several times per run (once per rejection reason and per set-aside
+    chunk), so the file is appended to. In 'w' mode only the last batch of the
+    day survived.
+    """
     rejected_indicators_data = f"logs/rejected_log/data_rejected"
     data_file = rejected_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d", time.gmtime()) +".log"
-    f = open(data_file, 'w')
-    f.write(f"{time.strftime('%Y-%m-%d', time.gmtime())}: {message}: {entry}")
-    f.close()
-    return    
+    with open(data_file, 'a') as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}: {message}: {entry}\n")
+    return
