@@ -19,6 +19,8 @@ Probes (one per run; each needs its own approval):
   activation   Pending-change visibility across sessions, and what activates
                changes: another session's logout, expiry, the owner's logout,
                /status/activate from another session.
+  expiry       Does a legacy session timing out activate its pending changes?
+               (An observer keeps its own session alive and never logs out.)
   validator    Single-URL ADD_TO_LIST over crafted URL patterns: which ones
                400, whether the body names the URL, how accepted URLs are
                stored, ADD/REMOVE idempotency, and a mixed batch.
@@ -32,8 +34,8 @@ Credentials are read from config.ini at the repo root (see scripts/_common.py).
 Usage (from the repo root):
   .venv/bin/python scripts/zia_probe.py <probe> [--auth legacy|zidentity] --confirm-host <host> ...
 
---auth defaults to [ZSCALER] auth_method. session, concurrency and editlock are
-legacy-only; token is zidentity-only.
+--auth defaults to [ZSCALER] auth_method. session, expiry, concurrency and editlock
+are legacy-only; token is zidentity-only.
 """
 import argparse
 import collections
@@ -397,6 +399,48 @@ def probe_activation(args) -> dict[str, Any]:
     return {"steps": steps, "category": name, "log": log}
 
 
+def probe_expiry(args) -> dict[str, Any]:
+    """Does a session timing out activate its pending changes?
+
+    Owner A makes one change and then goes silent (no logout). Observer O
+    keeps its own session alive with GET /status every 30 s (the timeout is
+    idle-based) and never logs out until the end, so the only event that can
+    activate A's change is A's session expiring.
+    """
+    o = c.ZiaClient("legacy", "O-observer")
+    o.login()
+    code, st, _ = status(o)
+    if st != "ACTIVE":
+        raise RuntimeError(f"tenant not ACTIVE before the probe (status {st!r}); re-run when it is")
+    a = c.ZiaClient("legacy", "A-owner")
+    a.login()
+    a, cat = ensure_probe_category(a, "expiry")
+    _, put = put_urls(a, cat["id"], cat["configuredName"], [f"expiry-{int(time.time())}.probe.example.com"],
+                      "ADD_TO_LIST")
+    last_a = time.monotonic()
+    _, a_state, _ = status(a)
+    print(f"  A added a URL ({put['status']}); A sees {a_state}")
+    flipped_after = None
+    timeline = []
+    while time.monotonic() - last_a < args.ttl + 240:
+        time.sleep(30)
+        code, st, info = status(o)
+        t = round(time.monotonic() - last_a)
+        timeline.append({"t_since_A_last_request_s": t, "status": st or info.get("body")})
+        print(f"  t+{t:4d}s since A's last request: O sees {st or info.get('body', '')[:80]}")
+        if st == "ACTIVE":
+            flipped_after = t
+            break
+    code, _, info = status(a)
+    a_after = {"status": code, "body": info.get("body")}
+    o.logout()
+    return {"ttl_assumed_s": args.ttl, "activated_after_s": flipped_after, "timeline": timeline,
+            "a_session_after": a_after,
+            "verdict": ("expiry activates pending changes" if flipped_after
+                        else "no activation observed within ttl+240 s"),
+            "log": sorted(a.log + o.log, key=lambda e: e["at"])}
+
+
 def probe_validator(args) -> dict[str, Any]:
     z = c.ZiaClient(args.mode)
     z.login()
@@ -589,7 +633,8 @@ def probe_cleanup(args) -> dict[str, Any]:
 PROBES = {
     "session": (probe_session, "legacy"), "token": (probe_token, "zidentity"),
     "concurrency": (probe_concurrency, "legacy"), "create": (probe_create, None),
-    "activation": (probe_activation, None), "validator": (probe_validator, None),
+    "activation": (probe_activation, None), "expiry": (probe_expiry, "legacy"),
+    "validator": (probe_validator, None),
     "size": (probe_size, None), "rate": (probe_rate, None),
     "editlock": (probe_editlock, "legacy"), "cleanup": (probe_cleanup, None),
 }

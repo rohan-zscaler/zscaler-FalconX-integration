@@ -1,0 +1,79 @@
+# Live probe findings
+
+Measured on 2026-12-07 against a ZIA test tenant on the zscalertwo cloud (legacy API auth) and Falcon US-1.
+The raw results are in `scripts/out/`, which is git-excluded.
+Everything below was observed on that tenant. Where something is inferred rather than observed, it says so.
+
+## ZIA sessions (legacy auth)
+
+| Question | Observed | Probe |
+|---|---|---|
+| Timeout value | `apiSessionTimeout` = 300 s; the API admin can read it from `GET /advancedSettings` (`uiSessionTimeout` = 1800 s) | recon |
+| Idle or absolute? | **Idle (sliding).** A session making a request every 30 s was still alive at 729 s (2.4× the timeout). One idle for 364 s was dead. | session |
+| Response once the session is dead | `401`, body `SESSION_NOT_VALID`, the same on every later call. No 403 was seen. | session |
+| Cookie | `JSESSIONID`, `Secure; HttpOnly`, `Expires` = 12 h. The cookie's expiry is not the session lifetime. | recon |
+| Visibility of pending changes | **Shared across all of the admin's sessions.** A brand-new session sees `PENDING` and the uncommitted category. | activation |
+| Logout | **Any live** session's logout activates the pending changes of every **live** session, including the logging-out session itself even when it changed nothing. Tested 3 ways. | activation, activation2 |
+| Session expiry activates? | **No.** A session that made a change and then expired (401 confirmed) left the tenant `PENDING` for over 9 minutes. Later logouts by other sessions **did not** activate it. Only an explicit `POST /status/activate` did. This contradicts the handoff's "timeout activates" assumption. | expiry, activation2 |
+| `POST /status/activate` | From any session, it activates all pending changes, including ones left by expired sessions. | activation, activation2 |
+| `/status` rate limit | `429` "Rate Limit (2/SECOND) exceeded", shared across the admin's sessions. `Retry-After: 1` comes as a header and also in the JSON body. | activation, concurrency |
+| PUT `/urlCategories` rate limit | `429` "Rate Limit (1/SECOND) exceeded" when two sessions PUT at the same moment; the limit is per admin, not per session. **No 409 / edit lock seen** with concurrent writers. Sequential PUTs take about 2.5 s each, so they never reach the limit. | editlock, rate |
+| `/urlLookup` burst | 12 back-to-back calls at about 3/s with no 429. The hourly cap (documented as 400/hr) was not tested, to avoid locking the tenant for an hour. | rate |
+| Concurrent sessions | 5 simultaneous sessions for one admin all worked; there's no session cap at 5. | concurrency |
+| Tenant restored | all `ProbeTest-*` categories deleted, activation done, quota back to 24,988, status `ACTIVE` | cleanup |
+
+**Design consequences**
+
+- **Retry 429 from either source.** Honor the `Retry-After` header and fall back to the JSON body. Pace writes at 1/s or slower, and never run concurrent writers. A 60 s sleep between lookups is about 20× slower than needed; pace at the documented rate and back off on 429.
+- **Drop the proactive re-login.** The proactive refresh in fork commit `e684c1a` (a new session every 240 s) is unnecessary and harmful. Keep one session alive, with a cheap keepalive call when it has been idle for about 4 minutes, and re-authenticate only on `401 SESSION_NOT_VALID`.
+- **Partial changes can go live mid-run.** Any logout activates partial work. A change from an abandoned or expired session stays pending until the next explicit activation by anyone, including an admin clicking Activate in the portal. Explicit `/status/activate` is the only reliable trigger.
+- **The sync must be safe to activate at any point.** Add first, then remove only stale URLs.
+- **Activate at checkpoints.** Call activate after the add phase and after the remove phase. Never rely on logout or expiry to do it.
+- **Crash recovery.** If `/status` is already `PENDING` when a run starts, log that a previous run (or someone else) left changes unactivated.
+- **Handoff risk 6 is moot.** `save_changes()` activating from a fresh session does activate the run's changes.
+- **A crash in the current code is dangerous.** If the remove phase ran, an admin's next Activate in the portal pushes an emptied category live.
+
+## ZIA URL validator (`PUT /urlCategories/{id}?action=ADD_TO_LIST`, one URL per call)
+
+| Input | Result |
+|---|---|
+| Any scheme: `http://`, `https://`, `ws://`, `wss://`, `tcp://`, `mtls://` | **400** `Invalid urls [<url>]` |
+| HTML entities (`&amp;`, `&#x2F;`, `&#47;`, `&lt;`) or `<` / `>` | **400** `URLs must not contain HTML content` (doesn't name the URL) |
+| `<script>…`, `%3Cscript%3E`, `?onerror=1` | **406** `Request Rejected`, from a web application firewall in front of the API (doesn't name the URL) |
+| Backslash, userinfo (`user@host`), IPv6 literal, non-ASCII host, non-ASCII path, markdown link | **400** `Invalid urls [<url>]` |
+| More than 1024 characters | **400** `Invalid urls [...]` (1024 accepted, 1025 rejected) |
+| Accepted | host, path, query, `host:port[/path]`, fragment, trailing slash, trailing dot, leading-dot wildcard, `[]()`, quotes, literal space, percent-encoding (including `%3Cb%3E`), punycode, `.html` paths, `t.js?site=`, OAuth error URLs |
+| Real Falcon corpus samples, scheme stripped | **all 49 accepted** (port+path+query, ws/tcp/mtls hosts, fragments, 300+ char URLs) |
+| A batch with one bad URL | the whole batch fails; for `Invalid urls` the body names the offending URL(s) |
+| ADD of a URL already present / REMOVE of one absent | **200 / 200**, so both are idempotent |
+| Stored form | Stored exactly as sent. Case is preserved, and `UPPER.Probe.Example.com/A/B`, `upper.probe.example.com/A/B` and `upper.probe.example.com/a/b` are **three separate entries**, each counted against quota. Storage order is not insertion order. |
+| Largest PUT tried | 10,000 URLs accepted in 28.5 s (larger sizes were not tried, because of quota) |
+| Category create (integration payload) | **400** `Request body is invalid.` (upstream issue #40). The cause is `"id": 0`; omitting `id` works. Whether `customCategory` is a string or a boolean doesn't matter. |
+
+**Design consequences**
+
+- **Normalize every URL.** Strip the scheme. Lowercase the host, and convert an IDN host to punycode instead of rejecting it. Percent-encode non-ASCII paths. Keep the port, path and query.
+- **Strip the fragment.** It's accepted, but browsers never send fragments, so an entry with one probably never matches. That last part is an inference, not tested.
+- **Reject what ZIA would reject.** Entities, `<` and `>`, backslash, userinfo, IPv6 literals, and anything over 1024 characters.
+- **Commit `14e9ae1` blamed the wrong URLs.** It said `.html`, `t.js?site=` and OAuth URLs were rejected; all three are accepted. The real causes are entities, angle brackets and schemes.
+- **The `[]()` filter in the June patched copy is unnecessary.** Brackets and parentheses are accepted.
+- **Handle failures by type:**
+  - `400 Invalid urls [...]`: drop the named URLs and retry.
+  - `400 HTML content` or `406`: bisect the chunk to find the offender.
+  - A `406` must never end the run. The current code raises on it.
+- **Large chunks are fine.** Since the 400 names the bad URLs, chunks of 1,000–5,000 work without the blast radius that motivated chunks of 100.
+
+## Falcon indicator pull (2,000 high-confidence URL indicators)
+
+| Finding | Detail |
+|---|---|
+| Current normalization keeps only the host for port+path URLs | 1,003 of 2,000 (998 IP hosts, 5 domains), e.g. `www.wc-vps.top:59818/cx` → `www.wc-vps.top` |
+| Duplicates after current normalization | 724 of 2,000 (36%); e.g. `43.142.89.112` appears 34 times |
+| Duplicates after scheme-aware canonicalization | 154 (http/https variants, fragments) |
+| Pagination | Truncating the Next-Page marker to whole seconds skips indicators that share the boundary second (2 per page here). Following Next-Page verbatim fixes it. |
+| Schemes in the feed | http 1150, https 833, ws 12, wss 2, mtls 2, tcp 1 |
+
+## Tenant facts
+
+- URL quota: 25,000 custom URLs (24,988 remaining before the probes).
+- No "CrowdStrike" category existed before testing.
