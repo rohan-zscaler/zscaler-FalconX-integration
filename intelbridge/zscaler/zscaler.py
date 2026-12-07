@@ -72,8 +72,9 @@ def create_catagory(token):
                'cache-control': "no-cache",
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
                'cookie': "JSESSIONID=" + str(token)}
+    # No "id": ZIA assigns it, and rejects an integer id with
+    # 400 "Request body is invalid." (issue #40).
     payload = {
-            "id": 0,
             "configuredName": zs_url_category,
             "customCategory": "true",
             "superCategory": "USER_DEFINED",
