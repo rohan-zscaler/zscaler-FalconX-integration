@@ -24,7 +24,7 @@ SENSITIVE_HEADERS = frozenset({
 # JSON / form / query field names (lower-case) whose values must never be logged.
 SENSITIVE_FIELDS = frozenset({
     "password", "apikey", "api_key", "token", "access_token", "refresh_token",
-    "secret", "client_secret", "jsessionid",
+    "secret", "client_secret", "jsessionid", "username",
 })
 # Delay used when a 429 response has no usable Retry-After header.
 DEFAULT_RETRY_AFTER_SECONDS = 60

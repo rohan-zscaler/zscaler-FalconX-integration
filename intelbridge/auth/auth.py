@@ -7,7 +7,7 @@ import configparser
 import requests
 import time
 import json
-from util.util import load_http_settings, log_http_error
+from util.util import load_http_settings, log_http_error, retry_after_seconds, wait_before_retry
 from falconpy import APIHarness
 
 
@@ -64,19 +64,56 @@ def obfuscateApiKey(now):
         key += seed[int(str(r)[j])+2]
     return key
 
+# Total seconds a sign-in may wait on 429 Retry-After before giving up.
+MAX_AUTH_RATE_LIMIT_WAIT_SECONDS = 600
+
+
 def zs_auth():
     """Generates a new Zscaler API Auth Token, hot off the press
+
+    Retried with the [HTTP] backoff: connection failures (including connect
+    timeouts) and 5xx. A 429 waits for Retry-After. A read timeout is NOT
+    retried. The request may have reached ZIA and created a session, and a
+    second sign-in would leave that session orphaned; when an orphaned session
+    expires it can activate pending changes. Other errors (wrong credentials,
+    for example) fail at once.
+
     returns: Zscaler API Auth token
     """
     logging.info(f"Authenticating user {zs_username} to Zscaler API")
-    now = int(time.time() * 1000)
     url = f"{zs_hostname}/api/v1/authenticatedSession"
-    obfuscated_api_key = obfuscateApiKey(now)
-    payload = {"username": zs_username, "password": zs_password,
-               "apiKey": obfuscated_api_key, "timestamp": now}
     headers = {'Content-Type': 'application/json','cache-control': "no-cache"}
-    response = requests.request("POST", url, headers=headers, data=json.dumps(payload),
-                                timeout=http_settings.timeout)
+    failures = 0
+    rate_limited_for = 0
+    while True:
+        # The obfuscated key embeds the timestamp, so it is rebuilt for every attempt.
+        now = int(time.time() * 1000)
+        obfuscated_api_key = obfuscateApiKey(now)
+        payload = {"username": zs_username, "password": zs_password,
+                   "apiKey": obfuscated_api_key, "timestamp": now}
+        try:
+            response = requests.request("POST", url, headers=headers, data=json.dumps(payload),
+                                        timeout=http_settings.timeout)
+        except requests.exceptions.ConnectionError as err:
+            failures += 1
+            logging.info(f"Error authenticating to Zscaler API: {err}")
+            wait_before_retry(failures, http_settings, err)
+            continue
+        if response.status_code == 429:
+            r = retry_after_seconds(response) + 1
+            rate_limited_for += r
+            if rate_limited_for > MAX_AUTH_RATE_LIMIT_WAIT_SECONDS:
+                break
+            logging.info(f"Zscaler API sign-in rate limited: sleeping for {r} seconds.")
+            time.sleep(r)
+            continue
+        if response.status_code >= 500:
+            failures += 1
+            logging.info(f"Error authenticating to Zscaler API: HTTP {response.status_code}")
+            wait_before_retry(failures, http_settings,
+                              requests.exceptions.HTTPError(f"{response.status_code}", response=response))
+            continue
+        break
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as err:
