@@ -167,3 +167,22 @@ def test_validate_category_excludes_the_seed_wherever_zia_lists_it():
                          "urls": ["first.example.com", zs.SEED_URL, "third.example.com"]}])
     category, _ = zs.validate_category("live")
     assert category["content"]["urls"] == ["first.example.com", "third.example.com"]
+
+
+def test_a_missing_seed_is_restored_before_anything_is_removed():
+    old, new = urls(10, "old"), urls(10, "old")[:6] + urls(4, "new")
+    fake = FakeZia(stored=set(old))  # no seed: removing every URL would empty the category
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        tenant = Tenant(rsps, fake)
+        ib.IntelBridge().update("live", {"urls": old, "has_seed": False}, "CUSTOM_01", {"urls": new}, False)
+    assert tenant.actions() == ["ADD", "REMOVE", "ADD", "ACTIVATE"]
+    assert tenant.live == set(new) | {zs.SEED_URL}
+
+
+@responses.activate
+def test_validate_category_reports_whether_the_seed_is_present():
+    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories?customOnly=true",
+                  json=[{"id": "CUSTOM_01", "configuredName": "CrowdStrike", "dbCategorizedUrls": [],
+                         "urls": ["first.example.com"]}])
+    category, _ = zs.validate_category("live")
+    assert category["content"]["has_seed"] is False

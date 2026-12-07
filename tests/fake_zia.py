@@ -12,7 +12,8 @@ against the bridge, not in its favor.
   other error in the same chunk.
 - A scheme, a backslash, userinfo, or over 1,024 characters gets 400
   "Invalid urls [a, b]". It names every offender, comma-separated, JSON-escaped.
-- REMOVE_FROM_LIST validates exactly like ADD_TO_LIST.
+- REMOVE_FROM_LIST validates exactly like ADD_TO_LIST, and refuses to remove a
+  category's last URL (400 "At least 1 URL or keyword should be entered").
 - The quota counts URLs across the whole tenant, other categories included.
   ADD of a URL already present is free and idempotent. Removals free quota
   at once.
@@ -48,6 +49,9 @@ class FakeZia:
             return 400, {}, json.dumps({"code": "INVALID_INPUT_ARGUMENT",
                                         "message": f"Invalid urls [{', '.join(bad)}]"})
         if action == "REMOVE_FROM_LIST":
+            if not self.stored - set(urls):
+                return 400, {}, json.dumps({"code": "INVALID_INPUT_ARGUMENT",
+                                            "message": "At least 1 URL or keyword should be entered"})
             self.stored -= set(urls)
         elif action == "ADD_TO_LIST":
             new = set(urls) - self.stored

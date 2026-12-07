@@ -23,7 +23,7 @@ import time
 import configparser
 import sys
 from indicators.indicators import get_indicators, prepare_indicators #, write_data
-from zscaler.zscaler import look_up_indicators, push_indicators, save_changes, validate_category
+from zscaler.zscaler import SEED_URL, look_up_indicators, push_indicators, save_changes, validate_category
 from auth.auth import cs_auth
 from auth.auth import zs_auth
 from util.util import convert, next_hour
@@ -103,6 +103,11 @@ class IntelBridge():
             degraded.append("new indicator set much smaller than the category; previous indicators kept")
             replace = False
         removed = None
+        if replace and not content.get('has_seed', True):
+            # ZIA refuses to remove a category's last URL ("At least 1 URL or keyword
+            # should be entered"), so the seed must be present before removing.
+            logging.info("[Zscaler API] Restoring the category's seed URL before removing indicators.")
+            _, token = push_indicators(token, category, {'urls': [SEED_URL]}, False)
         if replace:
             logging.info("[Zscaler API] Removing previous indicators. They stay in force until the "
                          "changes are activated at the end of this run, unless another session "
