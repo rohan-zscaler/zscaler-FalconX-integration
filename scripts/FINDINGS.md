@@ -172,3 +172,24 @@ These lower the confidence of some rows above. None of them changes the design, 
 - **Chunks of about 1,000.** That's about 6 s per PUT at 20K. The response echo grows with category size, so the chunk size stays adaptive.
 - **Quota handling.** Parse a 403 `INVALID_OPERATION` "Exceeded the overall url limit" as quota-full: stop adding, don't retry. Pre-compute the budget from `urlQuota` so it never happens.
 - **Error handling by type.** For "Invalid urls", JSON-decode and split the names; drop only names that exactly match URLs in the chunk. For "HTML content" or 406, bisect.
+
+## PR 0 acceptance (`fix/pr0-hotfixes` @ `ba33866`, `limit=1000`, same tenant)
+
+| | Baseline run 1 / 2 (old code) | PR 0 run A / B |
+|---|---|---|
+| Category create | 400; created by hand | **created by the bridge (run A)** |
+| Wall time | 12m 20s / 13m 38s | **1m 46s / 2m 13s** |
+| Lookups (10 × 100) | about 10m 25s | **about 1m 32s** (9 s pacing) |
+| Sign-ins per run | 4 (2 proactive re-logins) | **1** |
+| Attempted → pushed | 486 → 486 / 472 → 472 | 474 → 474 / 474 → 474 |
+| Errors (401/403/409/412/429/400/406) | none | none |
+| Activations during the run (observer) | run 2: **one mid-ADD, at 357/437 URLs** | run B: **none**; the only PENDING → ACTIVE was `save_changes()` |
+
+Observer timeline for run B (UTC):
+```
+22:07:26  ACTIVE   144   <- REMOVE in progress (/status lags the first PUT by a few seconds)
+22:07:32  PENDING    1   <- REMOVE done
+22:07:40  PENDING  443   <- ADD done
+22:07:45  ACTIVE   443   <- save_changes() activation (log 22:07:44): the only activation
+```
+With no abandoned sessions, nothing activated mid-run. The remove-all-then-add design still leaves the category empty in the pending view for about 8 s here (hours at 275K); PR 1's diff sync removes that window.
