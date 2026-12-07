@@ -14,7 +14,7 @@ Everything below was observed on that tenant. Where something is inferred rather
 | Cookie | `JSESSIONID`, `Secure; HttpOnly`, `Expires` = 12 h. The cookie's expiry is not the session lifetime. | recon |
 | Visibility of pending changes | **Shared across all of the admin's sessions.** A brand-new session sees `PENDING` and the uncommitted category. | activation |
 | Logout | **Any live** session's logout activates the pending changes of every **live** session, including the logging-out session itself even when it changed nothing. Tested 3 ways. | activation, activation2 |
-| Session expiry activates? | **No.** A session that made a change and then expired (401 confirmed) left the tenant `PENDING` for over 9 minutes. Later logouts by other sessions **did not** activate it. Only an explicit `POST /status/activate` did. This contradicts the handoff's "timeout activates" assumption. | expiry, activation2 |
+| Session expiry activates? | **Yes, but only other live sessions' changes.** When a session expires (about 300–350 s idle), ZIA activates the pending changes of the admin's *other live* sessions. The expiring session's *own* pending changes are **not** activated: they stay `PENDING` (over 9 minutes observed), and later logouts by other sessions don't activate them either. Only an explicit `POST /status/activate` does. Evidence: the `expiry` probe (the owner expired and its change stayed pending); baseline run 2 (an abandoned lookup session's expiry activated the live push session's partial changes); `expiry2` (an abandoned baseline session's expiry at exactly +300 s idle activated a live probe session's change). | expiry, expiry2, baseline-2 |
 | `POST /status/activate` | From any session, it activates all pending changes, including ones left by expired sessions. | activation, activation2 |
 | `/status` rate limit | `429` "Rate Limit (2/SECOND) exceeded", shared across the admin's sessions. `Retry-After: 1` comes as a header and also in the JSON body. | activation, concurrency |
 | PUT `/urlCategories` rate limit | `429` "Rate Limit (1/SECOND) exceeded" when two sessions PUT at the same moment; the limit is per admin, not per session. **No 409 / edit lock seen** with concurrent writers. Sequential PUTs take about 2.5 s each, so they never reach the limit. | editlock, rate |
@@ -25,6 +25,7 @@ Everything below was observed on that tenant. Where something is inferred rather
 **Design consequences**
 
 - **Retry 429 from either source.** Honor the `Retry-After` header and fall back to the JSON body. Pace writes at 1/s or slower, and never run concurrent writers. A 60 s sleep between lookups is about 20× slower than needed; pace at the documented rate and back off on 429.
+- **Never abandon a session.** An abandoned session's expiry activates the live session's partial changes at an uncontrolled moment.
 - **Drop the proactive re-login.** The proactive refresh in fork commit `e684c1a` (a new session every 240 s) is unnecessary and harmful. Keep one session alive, with a cheap keepalive call when it has been idle for about 4 minutes, and re-authenticate only on `401 SESSION_NOT_VALID`.
 - **Partial changes can go live mid-run.** Any logout activates partial work. A change from an abandoned or expired session stays pending until the next explicit activation by anyone, including an admin clicking Activate in the portal. Explicit `/status/activate` is the only reliable trigger.
 - **The sync must be safe to activate at any point.** Add first, then remove only stale URLs.
@@ -109,8 +110,7 @@ An observer session (`scripts/observe.py`) polled `/status` and the category's U
 **The protection gap is real and timing-dependent.**
 - At 20:26:09 something other than `save_changes()` activated the tenant while only 357 of 437 new URLs were in place. Every URL from `old ∩ new` that hadn't been re-added yet was live-unprotected until the next activation.
 - Had the same activation landed 80 s earlier, during the REMOVE phase, the live category would have been empty.
-- **Likely trigger:** the expiry of a session the code abandoned at its 240 s proactive refresh. That session was last used at about 20:20:18, and 5m50s later the activation came, which matches the 300 s idle timeout plus sweep delay.
-- **Still unconfirmed:** that session had made no changes itself. The `expiry` probe showed that an expiring session does not activate its *own* changes. The confirmation probe below tests whether the expiry of a change-free session activates *other* sessions' changes.
+- **Trigger (confirmed by `expiry2`):** the expiry of the session the code abandoned at its 240 s proactive refresh. That lookup session's last request was about 20:20:18, and the activation came 5m50s later. Each abandoned session's expiry activates the live session's partial work, so the current design produces an uncontrolled activation roughly every 4 minutes for the whole run.
 - **At production scale the gap would be hours, not seconds.** With 275k URLs the REMOVE and ADD phases are hours long, so this is a near-certainty.
 
 **Other confirmations:**
