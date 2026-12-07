@@ -49,7 +49,7 @@ Everything below was observed on that tenant. Where something is inferred rather
 | ADD of a URL already present / REMOVE of one absent | **200 / 200**, so both are idempotent |
 | Stored form | Stored exactly as sent. Case is preserved, and `UPPER.Probe.Example.com/A/B`, `upper.probe.example.com/A/B` and `upper.probe.example.com/a/b` are **three separate entries**, each counted against quota. Storage order is not insertion order. |
 | Largest PUT tried | 10,000 URLs accepted in 28.5 s (larger sizes were not tried, because of quota) |
-| Category create (integration payload) | **400** `Request body is invalid.` (upstream issue #40). The cause is `"id": 0`; omitting `id` works. Whether `customCategory` is a string or a boolean doesn't matter. |
+| Category create (integration payload) | **400** `Request body is invalid.` (upstream issue #40). Isolated with single-field variants (results recorded from the session transcript, not saved to `scripts/out/`): `{id:0, customCategory:"true"}` 400; `{id:0, customCategory:true}` 400; no `id` → 200 (with string or boolean `customCategory`, and with `type`); `id:"ANY"` → 200. The cause is `"id": 0`. |
 
 **Design consequences**
 
@@ -138,3 +138,20 @@ An observer session (`scripts/observe.py`) polled `/status` and the category's U
 | Host only, everything | 711 |
 
 Exact-URL fidelity costs 55% more quota than today. It also blocks *less* for IP C2 infrastructure: each `ip:port/?a=a64…` variant blocks only itself, while a bare-IP entry blocks the whole server.
+
+## Caveats raised by the adversarial review
+
+These lower the confidence of some rows above. None of them changes the design, which is built to stay safe however activation behaves.
+
+- **Activation rule.**
+  - `expiry2`'s control session B never reached 300 s idle. The flip was attributed to an abandoned baseline session from log timestamps, not from that session's own request log.
+  - Baseline run 2's lag was 331–351 s, not exactly 300 s.
+  - "The expiring session's own changes stay pending" was observed once.
+  - The `session` probe overlapped other writing probes; its liveness verdict stands, but its PENDING/ACTIVE readings don't.
+  - Only one admin was tested, so per-admin vs tenant-wide scope is unknown.
+- **Validator.**
+  - The probe cut bodies at 600 characters, so a long `Invalid urls [...]` list was never seen.
+  - The URL-naming rule was tested with only one bad URL per batch.
+  - Whether REMOVE validates URLs was not tested.
+- **Lookup rate.** The burst test used 12 one-URL calls. It says nothing about the documented 400/hr cap or 100-URL payloads.
+- **Skip rate.** The Zscaler-flagged skip rate was **about 49%** of looked-up URLs (472/958, 468/940), not "a third".
