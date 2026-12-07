@@ -5,7 +5,6 @@ Methods for working with relevant Zscaler API endpoints
 import logging
 import configparser
 import requests
-import sys
 import time
 import json
 import math
@@ -40,6 +39,29 @@ CONFLICT_RETRY_SECONDS = 10
 MAX_CONFLICT_RETRIES = 30
 # Total seconds one request may wait on 429 Retry-After before the run stops.
 MAX_RATE_LIMIT_WAIT_SECONDS = 3600
+# Seconds between /urlLookup calls: 360 calls an hour, under the 400 per hour
+# that ZIA documents for this endpoint, with room for retries. A 429 is still
+# honored. The fixed 60 s used before made 1,000 URLs take 10 minutes and the
+# 275,000 maximum about 46 hours.
+DEFAULT_LOOKUP_INTERVAL_SECONDS = 10.0
+
+
+def _lookup_interval(section):
+    """Read the optional [ZSCALER] lookup_interval (seconds, 0 or more)."""
+    raw = section.get('lookup_interval')
+    if raw is None or not raw.strip():
+        return DEFAULT_LOOKUP_INTERVAL_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"config.ini [ZSCALER] lookup_interval must be a number of seconds, "
+                         f"0 or more; got {raw!r}")
+    return value
+
+
+LOOKUP_INTERVAL_SECONDS = _lookup_interval(zs_config)
 
 
 def _path(url):
@@ -198,40 +220,53 @@ def split_indicators(indicators):
     chunks = [indicators[i:i + 100] for i in range(0, len(indicators), 100)]
     return chunks
 
-def model_chunk(chunk):
-    """Transforms Indicator chunks into a Zscaler API ingestable model
-    chunk - list of unformatted indicators
-    returns: list of formatted indicators
+def model_chunk(chunk, sent=()):
+    """Transforms a /urlLookup response into the URLs to push.
+
+    URLs that Zscaler already flags (a non-empty urlClassificationsWithSecurityAlert)
+    are skipped: Zscaler's own threat categories cover them. Everything else is
+    pushed, including:
+    - response items without the urlClassificationsWithSecurityAlert key (no alert;
+      the bare except used to drop them, logging only the exception type), and
+    - URLs that were sent but are missing from the response, so a short or malformed
+      response never makes indicators disappear. (/urlLookup collapses identical
+      URLs into one item; those come back once and are pushed once.)
+    An item without a url is logged and skipped.
+
+    chunk - /urlLookup response (a list of dicts)
+    sent - the URLs that were looked up
+    returns: (modeled chunk, number of URLs skipped)
     """
     modeled_urls = []
-    categorized = []
     alert = []
+    unparseable = []
     if type(chunk) is not list:
-            return {'urls': [], 'dbCategorizedUrls': []}
-    for url in chunk:
-        try:
-            if url['urlClassificationsWithSecurityAlert']:
-                alert.append(url['url'])
-                pass
-            elif 'urlClassifications' not in url:
-                modeled_urls.append(url['url'])
-            elif 'MISCELLANEOUS_OR_UNKNOWN' in url['urlClassifications']:
-                modeled_urls.append(url['url'])
-            else:
-                modeled_urls.append(url['url'])
-        except:
-            e = sys.exc_info()[0]
-            logging.info(str(e))
-            pass
-        
+        logging.warning("[Zscaler API] /urlLookup returned a non-list body; pushing the chunk without a lookup.")
+        return {'urls': list(sent)}, 0
+    returned = set()
+    for item in chunk:
+        url = item.get('url') if isinstance(item, dict) else None
+        if not url:
+            unparseable.append(str(item)[:200])
+            continue
+        returned.add(url.lower())
+        if item.get('urlClassificationsWithSecurityAlert'):
+            alert.append(url)
+        else:
+            modeled_urls.append(url)
+    missing = [u for u in dict.fromkeys(sent) if u.lower() not in returned]
+    if missing:
+        logging.info(f"[Zscaler API] {len(missing)} URL(s) missing from the /urlLookup response; pushing them.")
+        modeled_urls += missing
+
     logging.info(f"urlClassificationsWithSecurityAlert qty:{len(alert)} ")
-    logging.info(f"misc qty:{len(categorized)} ")
-    modeled_chunk = {'urls': modeled_urls,
-                     }
-    write_rejected("urlClassificationsWithSecurityAlert known by zscaler", alert)
-    write_rejected("rejected by zscaler, misc reason", categorized)
-    amount_rejected = len(alert) + len(categorized)
-    return modeled_chunk, amount_rejected
+    if alert:
+        write_rejected("urlClassificationsWithSecurityAlert known by zscaler", alert)
+    if unparseable:
+        logging.warning(f"[Zscaler API] /urlLookup returned {len(unparseable)} item(s) without a url; skipped.")
+        write_rejected("urlLookup response item without a url", unparseable)
+    return {'urls': modeled_urls}, len(alert)
+
 
 def look_up_indicators(indicators, token):
     """Queries the Zscaler API with indicators to categorize them
@@ -249,12 +284,17 @@ def look_up_indicators(indicators, token):
     amount_rejected = 0
     print(f"{'='*20}Zscaler API URL Lookup{'='*20}")
     progress = [0, 0, len(chunks), "Looking up URLs in indicator chunk"]
-    for chunk in chunks:
+    for n, chunk in enumerate(chunks):
+        if n:
+            time.sleep(LOOKUP_INTERVAL_SECONDS)
         response, token = _send("POST", url, headers, token, data=json.dumps(chunk))
         if response.status_code == 400:
-            logging.info(f"[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Skipping this chunk.")
+            # The lookup only decides which URLs Zscaler already covers. If it fails,
+            # the chunk is pushed anyway; put_chunks sets aside any URL that ZIA
+            # really refuses. (It used to be dropped: up to 100 indicators lost.)
+            logging.info(f"[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Pushing the chunk without a lookup.")
+            ingestable['urls'] += chunk
             progress = increment(progress, len(chunk))
-            time.sleep(60)
             continue
         try:
             response.raise_for_status()
@@ -262,12 +302,14 @@ def look_up_indicators(indicators, token):
             logging.info(f"[Zscaler API] URL Lookup Error: {err}")
             log_http_error(response)
             raise
-        classified_chunk = response.json()
-        modeled_chunk, rejected = model_chunk(classified_chunk)
+        try:
+            classified_chunk = response.json()
+        except ValueError:
+            classified_chunk = None
+        modeled_chunk, rejected = model_chunk(classified_chunk, chunk)
         amount_rejected = amount_rejected + rejected
         ingestable['urls'] += modeled_chunk['urls']
         progress = increment(progress, len(chunk))
-        time.sleep(60)
     print(f"{'='*29}DONE{'='*29}")
     return ingestable, amount_rejected, token
 
