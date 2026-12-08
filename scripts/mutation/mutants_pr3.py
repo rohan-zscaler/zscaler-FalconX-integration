@@ -5,10 +5,14 @@ MUTANTS covers PR 3a; FALLBACK covers PR 3b and is added when PR3_FALLBACK is se
 (run it on a tree that has the fallback):
   PR3_FALLBACK=1 .venv/bin/python scripts/mutation/mutate.py SRC WORK scripts/mutation/mutants.py \\
       scripts/mutation/mutants_pr3.py
+NO_CHANGE covers the logout of a real run with nothing to change, and is added when
+PR3_NO_CHANGE is set (run it on a tree that has that fix).
 
 Last full runs (2026-12-08), with mutants.py: feat/pr3-operability at 4f98205, 231 of
 231 killed; feat/pr3-refused-removals, 259 of 260 killed at d300d98. The survivor,
-Q75, was killed by a test added in bc4eb91.
+Q75, was killed by a test added in bc4eb91. With PR3_NO_CHANGE: the no-change logout
+fix (04446f4, on feat/pr3-operability at 62946a3), 236 of 236 killed; merged with
+feat/pr3-refused-removals at 5399bf8, with PR3_FALLBACK too, 265 of 265 killed.
 """
 IB = 'intelbridge/intelbridge.py'
 ZS = 'intelbridge/zscaler/zscaler.py'
@@ -150,6 +154,25 @@ FALLBACK = [
  ('Q105 cap back at 25,000', ZS, 'MAX_REPLACE_URLS = 10000', 'MAX_REPLACE_URLS = 25000'),
 ]
 
+# A real run with nothing to change logs out only if /status shows ACTIVE (stacked on
+# PR 3a). Applied only when the branch has it.
+NO_CHANGE = [
+ ('Q106 no-change logout unconditional', IB,
+  '            status, token = self._status_before_logout(token)\n            self._log_out_if_nothing_pending(token, status, "Run")',
+  '            zs_logout(token)'),
+ ('Q107 no-change trusts its first status', IB,
+  '            status, token = self._status_before_logout(token)\n            self._log_out_if_nothing_pending(token, status, "Run")',
+  '            status = "ACTIVE"\n            self._log_out_if_nothing_pending(token, status, "Run")'),
+ ('Q108 no-change status read unguarded', IB,
+  '            status, token = self._status_before_logout(token)\n            self._log_out_if_nothing_pending(token, status, "Run")',
+  '            status, token = get_status(token)\n            self._log_out_if_nothing_pending(token, status, "Run")'),
+ ('Q109 no-change never logs out', IB, '            self._log_out_if_nothing_pending(token, status, "Run")', '            pass'),
+ ('Q110 no-change keeps its record', IB, '            run_state.mark_finished()\n            # The lookups can take hours',
+  '            pass\n            # The lookups can take hours'),
+]
+
 import os
 if os.environ.get("PR3_FALLBACK"):
     MUTANTS = MUTANTS + FALLBACK
+if os.environ.get("PR3_NO_CHANGE"):
+    MUTANTS = MUTANTS + NO_CHANGE
