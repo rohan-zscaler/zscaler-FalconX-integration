@@ -248,3 +248,29 @@ All runs were made from `run/pr1`. `observe.py` polled `/status` and the categor
 - whether `/status`, and activation, cover pending changes made by other admins;
 - traffic matching: case in paths, query strings, a bare IP on every port;
 - the lock across real concurrent runs on the tenant. Real-process tests cover it; it wasn't run live.
+
+## PR 3 acceptance (2026-12-08, `limit=500`, same tenant)
+
+PR 3a (`feat/pr3-operability` @ `4f98205`) and PR 3b (`feat/pr3-refused-removals` @ `bc4eb91`) ran from `run/pr1` (`disable_loop=1`). `observe.py` polled `/status` and the CrowdStrike category every 10 s. Times are UTC.
+
+| Step | Result |
+|---|---|
+| `--help` outside a config directory | Usage printed; exit 0; no `logs/` created |
+| `--preflight` | 9 PASS, 1 SKIP; exit 0. The SKIP is the admin role: `/adminRoles/lite` returns the role's name ("Super Admin") but **no permission fields**, so this check can't judge write access on this tenant. The new log is `-rw-------`, the user is `****@<domain>` and the client is `****<last 4>` |
+| `--dry-run`, then a real run | Plan: 23 kept, 377 new (150 flagged), 227 to add, 239 stale, trusted (400 vs 370). Run: 228 of 228 pushed, 239 of 239 removed, 0 rejected, exit 0, 18 s. One indicator of churn in between. `state/` was unchanged by the dry run except the lookup cache, and the dry run logged out once. Observer: one activation, about 11 s pending, 263 → 252 |
+| A run holds the lock | A second run, `--dry-run` and `--preflight` each exited **75**; the first run exited 0. Repeated 3 times |
+| A pending change held by the bridge's admin (`hold_pending.py`) | `--preflight`: `WARN ZIA /status: PENDING`, "not logging out", exit 0. `--dry-run`: "a real run would stop here", 0 logouts, exit 1. Observer: PENDING from the hold until the holder's own cleanup activated it (04:42:56–04:43:18). Repeated twice |
+| `category_name = ProbeTest-…-pr3name` | Dry run: "doesn't exist; a real run would create it", exit 0. Run: created it, 251 of 251 pushed, exit 0. The CrowdStrike category stayed at 252 |
+| `category_name` naming a category the bridge didn't create | `--preflight`: `FAIL category: … didn't create it`, exit 1. Run: the same RuntimeError before any write (0 add, remove or activate lines), exit 1 |
+| 3b, dry run and real run | No earlier run had ever logged a refused removal, so the category held no entries ZIA refuses. The fallback stayed off (no replace) and the run changed nothing, exit 0. The dry run's 1 stale entry and the run's 0 were two indicators swapping places at the edge of the newest-500 window between the two pulls (250/151/1 vs 251/150/0, 401 distinct both times) |
+| 3b, `probe_replace.py`: the bridge's own `replace_without()` | 1,000: 5.7 s; 5,000: 14.9 s; 10,002 (exactly the 10,000 cap afterwards): **22.7 s**; 10,003 (one over): not sent. Every size dropped exactly the 3 URLs, and kept the seed, the rest, the description and the keyword; `fields_changed` was empty. **The bridge's full-category body (every field from the GET) is accepted, and ZIA keeps the other fields.** |
+
+**Notes:**
+- An empty or non-JSON 2xx from `/urlCategories/lite` crashed `observe.py` (04:39). It now treats such a reply as "no data".
+- The crashed observer, and every preflight or dry run that stops on pending changes, leaves a session to expire about 300 s later. A held change can only be activated by such an expiry, so the A4 runs were timed against those expiries.
+- The cleanup also deleted `ProbeTest-20261208-acceptance-023915`, the category PR 1's acceptance left behind.
+
+**Still unverified:**
+- removing *real* legacy entries with the replace (this tenant has none, and none can be created now);
+- a replace above 10,000 URLs;
+- whether `/adminRoles/{id}` (not `/lite`) shows role permissions.

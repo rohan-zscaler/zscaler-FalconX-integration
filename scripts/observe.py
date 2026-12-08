@@ -25,13 +25,23 @@ import time
 import _common as c
 
 
+def _json(resp):
+    """The JSON body of a successful response, or None (an empty or non-JSON 2xx was seen live)."""
+    if not resp.ok:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        return None
+
+
 def category_count(z: c.ZiaClient, name: str):
     resp, _ = z.request("GET", "/urlCategories/lite")
-    for x in resp.json() if resp.ok else []:
+    for x in _json(resp) or []:
         if x.get("configuredName") == name:
             r2, _ = z.request("GET", f"/urlCategories/{x['id']}")
-            if r2.ok:
-                d = r2.json()
+            d = _json(r2)
+            if isinstance(d, dict):
                 return x["id"], d.get("customUrlsCount", len(d.get("urls") or []))
     return None, None
 
@@ -76,7 +86,8 @@ def main() -> int:
             z = c.ZiaClient("legacy", "observer")
             z.login()
             continue
-        state = (resp.json() or {}).get("status") if resp.ok else f"HTTP {resp.status_code}"
+        body = _json(resp)
+        state = body.get("status") if isinstance(body, dict) else f"HTTP {resp.status_code}"
         if state != last_state:
             emit({"event": "status_change", "from": last_state, "to": state})
             last_state = state
