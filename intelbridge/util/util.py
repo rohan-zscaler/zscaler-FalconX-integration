@@ -29,6 +29,9 @@ SENSITIVE_FIELDS = frozenset({
 })
 # Shown in place of the hidden part of an identifier (masked()).
 MASK = "****"
+# True while a run must not write the rejected or data logs (--dry-run, --preflight):
+# it rejects and pushes nothing.
+READ_ONLY = False
 # Delay used when a 429 response has no usable Retry-After header.
 DEFAULT_RETRY_AFTER_SECONDS = 60
 # Optional config.ini section holding timeout and retry settings.
@@ -416,7 +419,9 @@ def write_data(entry, deleted):
     entry - line to write to file
     deleted - boolean for deleted or new indicators
     returns: N/A
-    """    
+    """
+    if READ_ONLY:
+        return
     new_indicators_data = f"logs/data_log/data_new"
     deleted_indicators_data = f"logs/data_log/data_deleted"
     data_file = new_indicators_data if not deleted else deleted_indicators_data
@@ -432,6 +437,8 @@ def write_rejected(message, entry):
     chunk), so the file is appended to. In 'w' mode only the last batch of the
     day survived.
     """
+    if READ_ONLY:
+        return
     rejected_indicators_data = f"logs/rejected_log/data_rejected"
     data_file = rejected_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d", time.gmtime()) +".log"

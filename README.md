@@ -70,6 +70,24 @@ With Python 3.10+ installed:
 python3 intelbridge
 ```
 
+## Dry run
+```bash
+python3 intelbridge --dry-run
+```
+A dry run does what a run does up to its first change, then reports and exits instead. It pulls from Falcon, signs in to ZIA, checks for pending changes, reads the category and the quota, looks up the new indicators and applies the trust guard. Then it logs:
+- the category and how many entries it holds, or that a real run would create it;
+- the Falcon pull, and how many indicators are kept (in the feed and already in the category), new (and how many of those Zscaler already flags), stale and evicted (kept ones retired to make room when the quota is full; they aren't counted as kept);
+- the trust guard's verdict, with the numbers it compared;
+- the quota budget: how many URLs fit, before and after the removals;
+- what a real run would do, and the exit status it would have.
+
+It doesn't write to ZIA, create the category or activate anything: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. It writes nothing to `logs/rejected_log/` or `logs/data_log/`; its own log in `logs/` is the only file it writes there. It leaves `state/` as it was: it doesn't record the pull as trusted, start or advance the count of much smaller pulls, or write or delete `run_state.json`. It does save new URL lookup results in `lookup_cache.json`. They are the verdicts a real run would cache, so the real run that follows doesn't look the same URLs up again. Its lookups count against ZIA's `/urlLookup` budget like a real run's.
+
+A dry run takes the lock like a real run (status 75 if another run holds it) and runs once even in looping mode. While it runs, scheduled runs exit 75 and do nothing, and at a high `limit` a dry run's lookups can take hours. It stops where a real run would stop for pending changes, with status 1. Otherwise it exits with the status a real run would have, as far as that is known before writing: 1 if the plan already makes the run degraded (removals held back, indicators left out for the quota, no usable indicators), 0 if not. ZIA can still refuse URLs during the real run.
+
+It signs in to ZIA like a real run, so what follows about a dedicated admin applies to it too. At the end it reads `/status` again. If changes became pending while it ran (someone started editing during the lookups), it reports that a real run would stop before its first write, exits with status 1 and doesn't log out, since a logout would activate those changes. If nothing is pending, it logs out. If changes were pending when it started, it never logs out and leaves its session to expire, as a run that stops does.
+
+## Where to run it
 Run it from the directory that holds `config.ini` (under cron, `cd` there first): `logs/` and `state/` are found relative to it. `state/` must be writable and must persist between runs (in a container, put it on a volume). It is readable only by the user running the bridge and holds:
 - `lookup_cache.json`: recent URL lookup results.
 - `last_run.json`: the number of distinct indicators in the last trusted Falcon pull and the `limit` it was pulled with, and, while Falcon returns a much smaller feed, since when.

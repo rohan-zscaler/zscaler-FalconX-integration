@@ -106,6 +106,10 @@ INVALID_URLS_RE = re.compile(r"^Invalid urls \[(.*)\]$", re.DOTALL)
 # outcome is unknown (timeout, 5xx, a 2xx without a JSON body). A run that fails
 # can then tell whether it may have left changes pending (see intelbridge).
 writes_maybe_applied = 0
+# True while a run must not change anything in ZIA (--dry-run, --preflight): _send
+# then refuses every request but reads (GETs and URL lookups) before it is sent.
+# Signing in and out (auth.py) still work.
+READ_ONLY = False
 QUOTA_FULL_RE = re.compile(r"url limit of (\d+)\. With the addition of (\d+) new urls, "
                            r"the url count would become (\d+)")
 
@@ -165,6 +169,9 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
         RuntimeError: When fresh sessions keep being refused or a rate limit
             does not clear.
     """
+    if READ_ONLY and method != "GET" and not (method == "POST" and _path(url).endswith("/urlLookup")):
+        raise RuntimeError(f"[Zscaler API] Not sending {method} {_path(url)}: this run must not change "
+                           f"anything in ZIA.")
     failures = 0
     conflicts = 0
     auth_retries = 0

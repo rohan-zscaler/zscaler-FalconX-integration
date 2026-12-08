@@ -13,17 +13,34 @@ if sys.version_info < MINIMUM_PYTHON:
     sys.exit("Intel Bridge requires Python %d.%d or newer; found %s."
              % (MINIMUM_PYTHON + (sys.version.split()[0],)))
 
-import logging  # noqa: E402  (imports intentionally follow the version check)
-from intelbridge import IntelBridge  # noqa: E402
-from util.util import start_log  # noqa: E402
+import argparse  # noqa: E402  (imports intentionally follow the version check)
 
-def main():
+
+def parse_args(argv=None):
+    """The command line. Parsed before the bridge's modules are imported, since
+    they read config.ini, which --help doesn't need."""
+    parser = argparse.ArgumentParser(
+        prog="intelbridge",
+        description="Sync CrowdStrike Falcon URL indicators into a ZIA custom URL category. Run it from the "
+                    "directory that holds config.ini.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="pull, plan, look up and budget one run as a real run would, report the plan and "
+                             "exit with the status a real run would have, without writing to ZIA, activating, "
+                             "or changing state/ (only new URL lookup results are cached)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
     """Initializes and starts intel bridge object
     returns: N/A
     """
+    args = parse_args(argv)
+    import logging
+    from intelbridge import IntelBridge
+    from util.util import start_log
     start_log()
     logging.info("Intel Bridge main routine starting...")
-    intelbridge = IntelBridge()
+    intelbridge = IntelBridge(dry_run=args.dry_run)
     intelbridge.start()
     return
 
@@ -33,8 +50,3 @@ if __name__ == '__main__':
     returns: N/A
     """
     main()
-
-
-
-
-

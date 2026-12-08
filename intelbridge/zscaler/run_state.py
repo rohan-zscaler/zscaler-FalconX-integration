@@ -14,6 +14,10 @@ that let one run know what the previous one did.
   indicators (see zscaler.sync); "smaller_since" records when such pulls began.
 - lock: held for a whole cycle, from signing in to activating, so two runs never
   interleave. It is not held while looping mode sleeps between cycles.
+
+With READ_ONLY set (--dry-run, --preflight), nothing here writes or deletes a
+record; every function still gives the answer a real run would get. The lock
+works as usual.
 """
 import errno
 import json
@@ -41,10 +45,13 @@ SAMPLE_SPAN = 5000
 # between them starts the count again.
 SMALLER_PULLS_NEEDED = 3
 SMALLER_PULL_GAP_SECONDS = 36 * 3600
+# True while a run must leave state/ as it found it (see the module docstring).
+READ_ONLY = False
 
 
 def _write(path, data):
-    write_json(path, data)
+    if not READ_ONLY:
+        write_json(path, data)
 
 
 def _read(path):
@@ -90,6 +97,8 @@ def landed(record, present):
 
 def mark_finished():
     """Record that this run's changes were activated, or that it made none."""
+    if READ_ONLY:
+        return
     try:
         RUN_STATE_FILE.unlink()
     except FileNotFoundError:
