@@ -55,7 +55,7 @@ def test_activation_with_an_ended_session_signs_in_once_and_uses_it_for_everythi
     responses.add(responses.GET, STATUS, json={"status": "PENDING"})
     responses.add(responses.POST, ACTIVATE, json={"status": "ACTIVE"})
     responses.add(responses.DELETE, AUTH, status=200)
-    assert zs.save_changes("expired") == {"status": "ACTIVE"}
+    assert zs.save_changes("expired") == ({"status": "ACTIVE"}, "fresh")
     assert len(sign_ins()) == 1
     after = [c for c in responses.calls[2:]]
     assert [c.request.method for c in after] == ["GET", "POST", "DELETE"]
@@ -199,7 +199,7 @@ def test_sign_in_is_not_retried_after_a_read_timeout():
 
 
 @responses.activate
-def test_sign_in_with_wrong_credentials_fails_at_once_without_logging_the_username(caplog):
+def test_sign_in_with_wrong_credentials_fails_at_once_and_the_error_dump_has_no_credentials(caplog):
     responses.add(responses.POST, AUTH, status=401, json={"code": "AUTHENTICATION_FAILED"})
     with caplog.at_level(logging.INFO):
         with pytest.raises(requests.exceptions.HTTPError):
@@ -211,10 +211,12 @@ def test_sign_in_with_wrong_credentials_fails_at_once_without_logging_the_userna
 
 @responses.activate
 def test_category_calls_hand_back_the_token():
-    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories?customOnly=true", status=401)
+    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories/lite", status=401)
     login(responses, "fresh")
-    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories?customOnly=true",
-                  json=[{"id": "CUSTOM_01", "configuredName": "CrowdStrike", "urls": ["mine.ppxxmr.com", "a.example.com"],
-                         "dbCategorizedUrls": []}])
+    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories/lite",
+                  json=[{"id": "CUSTOM_01", "configuredName": "CrowdStrike"}])
+    responses.add(responses.GET, f"{ZIA}/api/v1/urlCategories/CUSTOM_01",
+                  json={"id": "CUSTOM_01", "urls": [zs.SEED_URL, "a.example.com"], "dbCategorizedUrls": []})
     category, token = zs.validate_category("expired")
     assert token == "fresh" and category["id"] == "CUSTOM_01"
+    assert all(cookie(c) == "JSESSIONID=fresh" for c in responses.calls[2:])

@@ -26,7 +26,8 @@ def test_named_invalid_urls_are_set_aside_and_the_rest_resent(rejected_log):
     fake = FakeZia()
     bad = ["invalid.example.com\\a", "http://scheme.example.com/x"]
     counts = push(good(9000) + bad, fake)
-    assert counts == {"pushed": 9000, "rejected": 2, "unisolated": 0, "quota_skipped": 0}
+    assert counts == {"pushed": 9000, "rejected": 2, "unisolated": 0, "quota_skipped": 0,
+                      "rejected_urls": [bad[1], bad[0]], "skipped_urls": []}
     assert fake.stored == set(good(9000))
     assert fake.calls == [("ADD_TO_LIST", 5000), ("ADD_TO_LIST", 4002), ("ADD_TO_LIST", 4000)]
     assert "rejected by ZIA" in rejected_log() and "invalid.example.com\\a" in rejected_log()
@@ -63,8 +64,7 @@ def test_waf_406_budget_stops_halving_and_marks_the_chunks_unisolated(monkeypatc
     assert counts["pushed"] + counts["rejected"] == 20000
     assert counts["unisolated"] > 0
     assert sum(1 for a, n in fake.calls) < 40
-    # each PUT is followed by the write interval, failed ones included
-    assert counts["rejected"] >= 4
+    assert counts["rejected"] >= 4    # every trigger is set aside
 
 
 def test_unnamed_budget_exhaustion_is_reported_as_unisolated(monkeypatch):
@@ -86,6 +86,7 @@ def test_quota_counts_other_categories_and_fills_what_still_fits(rejected_log):
     fake = FakeZia(quota=25000, used_elsewhere=24000)
     counts = push(good(3000), fake)
     assert counts["pushed"] == 1000 and counts["quota_skipped"] == 2000
+    assert counts["skipped_urls"] == good(3000)[1000:], "skipped URLs are returned, for a retry"
     assert len(fake.stored) == 1000
     assert "custom URL quota full" in rejected_log()
 
@@ -143,4 +144,14 @@ def test_halving_uses_the_whole_unnamed_budget_before_giving_up(monkeypatch):
     monkeypatch.setattr(zs, "MAX_UNNAMED_REJECTIONS", 3)
     fake = FakeZia()
     counts = push(good(7) + ["e.example.com/&amp;"], fake)
-    assert counts == {"pushed": 7, "rejected": 1, "unisolated": 0, "quota_skipped": 0}
+    assert counts == {"pushed": 7, "rejected": 1, "unisolated": 0, "quota_skipped": 0,
+                      "rejected_urls": ["e.example.com/&amp;"], "skipped_urls": []}
+
+
+def test_the_firewall_budget_isolates_an_offender_in_a_full_chunk(no_sleep):
+    # One script-like URL among 5,000 takes about 14 refusals to isolate; the
+    # default budget must allow that, or innocent URLs are set aside with it.
+    fake = FakeZia()
+    counts = push(good(4999) + ["w.example.com/?onerror=1"], fake)
+    assert counts["unisolated"] == 0
+    assert counts["rejected_urls"] == ["w.example.com/?onerror=1"] and counts["pushed"] == 4999

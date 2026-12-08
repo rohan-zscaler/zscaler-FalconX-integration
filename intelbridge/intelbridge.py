@@ -22,21 +22,40 @@ import logging
 import time
 import configparser
 import sys
+import indicators.indicators as ind
 from indicators.indicators import get_indicators, prepare_indicators #, write_data
-from zscaler.zscaler import SEED_URL, look_up_indicators, push_indicators, save_changes, validate_category
-from auth.auth import cs_auth
+import zscaler.zscaler as zia
+from zscaler.zscaler import (SEED_URL, empty_counts, get_remaining_quota, get_status, look_up_indicators,
+                             push_indicators, read_category, save_changes, validate_category)
+from zscaler.sync import SMALLER_PULL_ACCEPTED_AFTER_SECONDS, newest_that_fit, plan_sync
+from zscaler import run_state
+from auth.auth import cs_auth, zs_logout
 from auth.auth import zs_auth
-from util.util import convert, next_hour
+from util.util import config_flag, convert, next_hour, write_rejected
 
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 chron_config = config['CHRON']
 chron = int(chron_config['disable_loop'])
-# The previous indicators are removed only if the new set is at least this
-# fraction of the current category. A much smaller set usually means the Falcon
-# pull or the lookup came back short, and removing on that basis would leave the
-# tenant unprotected. Below it, the new indicators are added and nothing is removed.
-MIN_REPLACEMENT_RATIO = 0.5
+# [ZSCALER] activate_pending_changes (default false). If ZIA already has pending
+# changes when a run starts (or before its first write) and they are not left over
+# from this bridge's own unfinished run, the run stops without changing or
+# activating anything. Otherwise its activation would also make someone else's
+# half-finished work live. Set true only when the ZIA admin is used by the bridge
+# alone.
+activate_pending_changes = config_flag(config['ZSCALER'], 'activate_pending_changes', False, 'ZSCALER')
+# Looping mode: seconds between cycles, and before trying again after a cycle that
+# stopped (pending changes, the lock held by another run, or an error).
+CYCLE_SECONDS = 12 * 60 * 60
+PENDING_RETRY_SECONDS = 60 * 60
+# /status can show ACTIVE for a few seconds after a write (seen after a run's
+# first PUT). A record of an unfinished run younger than RECENT_RUN_SECONDS is
+# therefore only dropped if /status still shows ACTIVE STATUS_LAG_SECONDS later.
+# After activating, the run likewise waits up to STATUS_LAG_SECONDS for /status
+# to show ACTIVE before it goes on.
+RECENT_RUN_SECONDS = 5 * 60
+STATUS_LAG_SECONDS = 30
+STATUS_POLL_SECONDS = 5
 class IntelBridge():
     def __init__(self):
         """Initializes the class and saves start time
@@ -45,124 +64,348 @@ class IntelBridge():
         logging.info("Initializing Intel Bridge")
         self.start_time = int(time.time())
         return
-    
+
     def pull(self, falcon, deleted):
         """Handles getting new Indicators from Falcon API.
-        token - Falcon API Auth token
+        falcon - authenticated Falcon API client
         deleted - Boolean for pulling new or deleted indicators
-        returns: List containing indicators pulled from Falcon API
+        returns: (indicator IDs pulled from Falcon API, whether the pull completed)
         """
-        indicators = get_indicators(falcon, deleted)
-        return indicators
+        return get_indicators(falcon, deleted)
 
-    def prepare(self, token, indicators):
-        """Handles transforming indicators object into a Zscaler API ready model
-        token - Zscaler API Auth token
-        indicators - List containing indicators pulled from Falcon API
-        returns: (indicators formatted for Zscaler API ingestion, amount rejected,
-                  current Zscaler API Auth token)
-        """
-        prepared, amount_rejected_crwd = prepare_indicators(indicators)
-        ingestable, amount_rejected_zs, token = look_up_indicators(prepared, token)
-        amount_rejected = amount_rejected_zs + amount_rejected_crwd
-        return ingestable, amount_rejected, token
-    
-    def update(self, token, content, category, ingestable, deleted):
-        """Handles updating the URL Category content
+    def sync(self, token, category, plan, to_add, free_quota):
+        """Applies a sync plan to the URL category, then activates.
 
-        Replaces the category's previous indicators with the new ones, then
-        activates. The category is never left emptier than the data justifies:
-        - No new indicators: nothing is removed and nothing is activated.
-        - New set below MIN_REPLACEMENT_RATIO of the current category: the new
-          indicators are added and the previous ones are kept.
-        - Chunks set aside whole because the rejection budget ran out (see
-          zscaler.put_chunks): the removed indicators are added back before
-          activating.
-        Each of these, a full URL quota, and indicators that could not be removed
-        mark the run as degraded.
+        Order:
+        1. New URLs, as many as fit in the free quota.
+        2. Stale URLs, and any kept URLs retired to make room (plan.evicted), are
+           removed, if the plan allows it.
+        3. The remaining new URLs, and any that the quota skipped in step 1.
+        Adding first means a migration that rewrites entries never leaves their
+        threats uncovered, even if the run stops part way.
+
+        Before activating:
+        - If new URLs were set aside without isolating the offender before the
+          removal, nothing is removed this run. If that happens after it, the
+          removed URLs are added back, retired feed URLs first.
+        - Room retired for new URLs that ZIA then refused goes back to the newest
+          retired URLs.
+        - After a removal the category is read back, and any kept or added URL
+          that is missing is added again.
+        Activation happens when anything changed.
 
         token - Zscaler API Auth token
-        category - Entity ID of the Zscaler custom URL category
-        content - Current list of URLs to be removed
-        ingestable - Indicator list formatted for Zscaler API ingestion
-        deleted - Boolean for pulling new or deleted indicators
-        returns: (counts for the added URLs or None, counts for the removed URLs or None,
-                  list of reasons the run is degraded)
+        category - {'id', 'content': {'urls', 'has_seed'}} from validate_category
+        plan - zscaler.sync.SyncPlan
+        to_add - new URLs to add, newest first, within the quota budget
+        free_quota - URLs that fit before anything is removed (None if unknown)
+        returns: (counts for the additions, counts for the removals or None,
+                  list of reasons the run is degraded, token)
         """
-        previous = content['urls'] or []
-        new = ingestable['urls'] or []
+        category_id, content = category['id'], category['content']
         degraded = []
-        if not new:
-            logging.error("No indicators to push. Leaving the category unchanged: nothing removed, "
-                          "nothing activated.")
-            return None, None, ["no indicators to push"]
-        replace = bool(previous)
-        if previous and len(set(new)) < MIN_REPLACEMENT_RATIO * len(set(previous)):
-            logging.warning(f"Only {len(set(new))} indicators to push, but the category holds "
-                            f"{len(set(previous))}. Adding them without removing the previous indicators.")
-            degraded.append("new indicator set much smaller than the category; previous indicators kept")
-            replace = False
+        added = {'pushed': 0, 'rejected': 0, 'unisolated': 0, 'quota_skipped': 0, 'rejected_urls': []}
         removed = None
-        if replace and not content.get('has_seed', True):
+        changed = False
+
+        def push(urls, remove=False):
+            nonlocal token, changed
+            counts, token = push_indicators(token, category_id, {'urls': urls}, remove)
+            if counts['pushed']:
+                changed = True
+            return counts
+
+        def add(urls):
+            if not urls:
+                return empty_counts()
+            logging.info(f"[Zscaler API] Adding {len(urls)} new indicators.")
+            counts = push(urls)
+            for k in ('pushed', 'rejected', 'unisolated'):
+                added[k] += counts[k]
+            added['rejected_urls'] += counts['rejected_urls']
+            return counts
+
+        remove = plan.remove
+        seed_missing = remove and not content.get('has_seed', True)
+        if seed_missing:
             # ZIA refuses to remove a category's last URL ("At least 1 URL or keyword
-            # should be entered"), so the seed must be present before removing.
+            # should be entered"), so the seed goes back before removing. With the
+            # quota full it has to wait for the removal's room.
             logging.info("[Zscaler API] Restoring the category's seed URL before removing indicators.")
-            _, token = push_indicators(token, category, {'urls': [SEED_URL]}, False)
-        if replace:
-            logging.info("[Zscaler API] Removing previous indicators. They stay in force until the "
-                         "changes are activated at the end of this run, unless another session "
-                         "activates changes first.")
-            removed, token = push_indicators(token, category, content, True)
-            if removed['rejected']:
-                degraded.append(f"{removed['rejected']} previous indicators could not be removed")
-        # push new content
-        logging.info(f"[Zscaler API] Pushing new indicators")
-        added, token = push_indicators(token, category, ingestable, False)
+            seed_missing = not push([SEED_URL])['pushed']
+        first = to_add if free_quota is None else to_add[:max(0, free_quota)]
+        first_counts = add(first)
+        if remove and first_counts['unisolated']:
+            logging.warning("[Zscaler API] New indicators were set aside without isolating the offender; "
+                            "keeping the stale indicators this run.")
+            degraded.append("stale indicators kept: new indicators were set aside without isolation")
+            remove = False
+        if remove:
+            logging.info(f"[Zscaler API] Removing {len(plan.stale)} stale indicators"
+                         + (f" and retiring the {len(plan.evicted)} oldest to make room" if plan.evicted else "")
+                         + ".")
+            removed = push(plan.stale + plan.evicted, remove=True)
+            removed['readded'] = removed['refilled'] = 0
+            if seed_missing:
+                seed_missing = not push([SEED_URL])['pushed']
+        if seed_missing:
+            degraded.append("the category's seed URL could not be restored")
+        # What the removal made room for, and anything the quota skipped before it.
+        rest_counts = add(to_add[len(first):] + first_counts['skipped_urls'])
+        added['quota_skipped'] = rest_counts['quota_skipped']
+        if removed and removed['pushed']:
+            if rest_counts['unisolated']:
+                logging.error("[Zscaler API] Some new indicators were set aside whole after removing stale "
+                              "ones. Adding the removed indicators back, retired feed indicators first, as "
+                              "far as the URL quota allows, before activating.")
+                removed['readded'] += push(list(reversed(plan.evicted)) + plan.stale)['pushed']
+                degraded.append("removed indicators added back: new indicators were set aside without isolation")
+            elif plan.evicted and added['rejected']:
+                back = list(reversed(plan.evicted))[:added['rejected']]
+                logging.info(f"[Zscaler API] ZIA refused {added['rejected']} of the new indicators; returning "
+                             f"{len(back)} of the retired indicators to the room they leave.")
+                removed['refilled'] = push(back)['pushed']
+                removed['readded'] += removed['refilled']
+            # Check, before activating, that the removal took nothing the category should keep.
+            try:
+                current, token = read_category(token, category_id)
+            except Exception as err:
+                logging.error(f"[Zscaler API] Could not read the category back after the removal ({err}); "
+                              f"activating without that check.")
+                degraded.append("the category could not be checked after the removal")
+                current = None
+            present = set(current['urls']) if current else set()
+            not_added = set(added['rejected_urls']) | set(rest_counts['skipped_urls'])
+            expected = [u for u in plan.keep if u not in set(plan.evicted)] + \
+                       [u for u in to_add if u not in not_added]
+            missing = [u for u in expected if u not in present] if current else []
+            if missing:
+                logging.error(f"[Zscaler API] {len(missing)} indicators that should stay were missing after "
+                              f"the removal; adding them again before activating.")
+                push(missing)
+                degraded.append(f"{len(missing)} indicators were missing after the removal and were added again")
         if added['unisolated']:
             degraded.append(f"{added['unisolated']} indicators set aside without finding the offending URL")
-            if removed and removed['pushed']:
-                logging.error("[Zscaler API] Some chunks were set aside whole. Adding the previous "
-                              "indicators back before activating.")
-                _, token = push_indicators(token, category, content, False)
         if added['quota_skipped']:
             degraded.append(f"{added['quota_skipped']} indicators skipped: custom URL quota full")
-        # activate, in the same session that made the changes
-        save_changes(token)
-        return added, removed, degraded
+        if changed:
+            # activate, in the same session that made the changes
+            _, token = save_changes(token)
+        else:
+            logging.info("[Zscaler API] Nothing changed; nothing to activate.")
+            try:
+                zs_logout(token)
+            except Exception as err:
+                logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
+        return added, removed, degraded, token
 
     def etl_loop(self, falcon, zs_token, deleted, loop):
-        """Main runtime loop - pulls, prepares, and pushes new indicators
-        cs_token - Falcon API Auth token
-        zs_token - Zscaler API Auth token
-        category - Name of Zscaler custom URL category from config.ini
+        """Runs one cycle under the run lock, then, in looping mode, waits for the next.
+        falcon - authenticated Falcon API client, or None to sign in once the lock is held
+        zs_token - Zscaler API Auth token, or None to sign in after the Falcon pull
         deleted - Boolean for pulling new or deleted indicators
-        loop - Iteration numberå
-        returns: switched deleted and new iteration number
+        loop - Iteration number
+        returns: deleted and the next iteration number
         """
         logging.info(f"Starting Pull/Prepare/Push Loop # {loop} "
                      f"With {'deleted' if deleted else 'new'} indicators")
         if(chron == 1):
             logging.info("Looping Disabled! Exiting after this run.")
-        category, zs_token = validate_category(zs_token)
-        category_name = category['id']
-        content = category['content']
+        lock = run_state.RunLock()
+        if not lock.acquire():
+            logging.error("Another Intel Bridge run is in progress in this directory (state/lock); not starting.")
+            if(chron == 1):
+                sys.exit(1)
+            logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
+            pause = PENDING_RETRY_SECONDS
+        else:
+            try:
+                if falcon is None:
+                    # Sign in only once the lock is held: a ZIA session left behind by a
+                    # run that can't start would, when it expires, activate the running
+                    # run's half-made changes.
+                    falcon = cs_auth()
+                pause = self._etl_cycle(falcon, zs_token, deleted, loop)
+            finally:
+                lock.release()
+        time.sleep(pause)
+        return deleted, loop + 1
+
+    def _etl_cycle(self, falcon, zs_token, deleted, loop):
+        """One pull, plan and sync. returns: seconds to wait before the next cycle (looping mode)."""
         start = int(time.time())
-        indicators = self.pull(falcon, deleted)
-        ingestable, amount_rejected, zs_token = self.prepare(zs_token, indicators)
-        # write_data(ingestable, deleted)
-        added, removed, degraded = self.update(zs_token, content, category_name, ingestable, deleted)
+        # Falcon first: a Falcon problem (a wrong secret, a missing scope) then stops
+        # the run before anything changes in ZIA, and a long pull doesn't leave a
+        # ZIA session idle.
+        indicators, complete = self.pull(falcon, deleted)
+        candidates, n_unusable = prepare_indicators(indicators)
+        candidates = [u for u in candidates if u != SEED_URL]  # already in the category as its seed
+        if zs_token is None:
+            zs_token = zs_auth()
+        status, zs_token = get_status(zs_token)
+        if status == "ACTIVE" and run_state.started_within(RECENT_RUN_SECONDS):
+            # A run that stopped moments ago: its changes may not show yet.
+            time.sleep(STATUS_LAG_SECONDS)
+            status, zs_token = get_status(zs_token)
+        # Anything but ACTIVE (PENDING, or a status this code doesn't know) is treated
+        # as pending changes.
+        pending = status != "ACTIVE"
+        if not pending:
+            # Nothing is pending, so nothing an earlier run did can be left over: a
+            # record of one would later pass someone else's changes off as its own.
+            run_state.mark_finished()
+        marker = run_state.unfinished() if pending else None
+        if pending and marker is None and not activate_pending_changes:
+            return self.stop_for_pending_changes(deleted, loop)
+        # Create a missing category only when that can't mix with someone else's changes.
+        category, zs_token = validate_category(zs_token, create=not pending or activate_pending_changes)
+        if category is None:
+            if marker and marker.get("category") is None:
+                # A record of creating the category, which doesn't exist: that create
+                # never applied (pending categories show to every session), so what
+                # is pending is someone else's.
+                run_state.mark_finished()
+            return self.stop_for_pending_changes(deleted, loop)
+        content = category['content']
+        present = set(content['urls']) | ({SEED_URL} if content.get('has_seed', True) else set())
+        record = run_state.unfinished(category['id']) if pending else None
+        ours = record is not None and run_state.landed(record, present)
+        if record is not None and not ours:
+            # The record's writes don't show in the category: they never landed, so
+            # what is pending is someone else's.
+            run_state.mark_finished()
+        if pending and not ours and not activate_pending_changes:
+            return self.stop_for_pending_changes(deleted, loop)
+        if pending or content.get('created'):
+            # Activate what is already pending now: the category this run just
+            # created, an earlier run's unfinished changes, or (with
+            # activate_pending_changes) someone else's. The rest of the run is then
+            # an ordinary one: anything that becomes pending from here on stops it
+            # before its first write.
+            if ours:
+                logging.warning("A previous run of the bridge stopped before activating; activating "
+                                "its pending changes now.")
+            elif pending:
+                logging.warning("ZIA has pending changes from another session; activate_pending_changes = "
+                                "true, so they are activated now.")
+            _, zs_token = save_changes(zs_token, logout=False)
+            zs_token = self._wait_for_active(zs_token)
+        current = content['urls']
+        plan = plan_sync(candidates, current, complete)
+        # Only URLs that aren't in the category yet are looked up.
+        lookup, n_flagged, zs_token = look_up_indicators(plan.new, zs_token)
+        to_add = lookup['urls']
+        # The trust guard compares like with like: candidates with the last trusted
+        # pull's candidates; without one, what the category will hold for the feed
+        # (kept and new URLs that passed the lookup) with what it holds now.
+        baseline = run_state.pull_baseline(ind.limit)
+        size = None if baseline is not None else len(plan.keep) + len(to_add)
+        plan = plan_sync(candidates, current, complete, baseline, size=size)
+        if not plan.trusted and complete and candidates:
+            # Much smaller than expected: a fault, unless it persists.
+            if run_state.smaller_pull_accepted(SMALLER_PULL_ACCEPTED_AFTER_SECONDS):
+                logging.warning(f"Falcon has returned a much smaller feed for over "
+                                f"{SMALLER_PULL_ACCEPTED_AFTER_SECONDS // 3600} hours; accepting "
+                                f"{len(candidates)} indicators as the feed's new size.")
+                plan = plan_sync(candidates, current, complete, baseline, accept_smaller=True, size=size)
+        if plan.trusted:
+            run_state.record_trusted_pull(len(candidates), ind.limit)
+        degraded = []
+        if plan.held_back:
+            logging.warning(f"Not removing {len(plan.stale)} stale indicators: {plan.held_back}.")
+            degraded.append(f"removals held back: {plan.held_back}")
+        remaining, zs_token = get_remaining_quota(zs_token)
+        free = None
+        over_budget = []
+        quota_full = False      # the newest indicators that fit were chosen (newest_that_fit)
+        if remaining is not None:
+            seed_missing = not content.get('has_seed', True)
+
+            def room(removing):
+                # Removing may first need the seed back, which takes a slot.
+                return max(0, remaining - (1 if removing and seed_missing else 0))
+            free = room(plan.remove)
+            budget = free + (len(plan.stale) if plan.remove else 0)
+            if len(to_add) > budget and plan.trusted:
+                # The quota is full: keep the newest indicators, kept and new alike,
+                # with a slot for the seed if it has to come back.
+                slots = len(plan.keep) + len(plan.stale) + remaining - (1 if seed_missing else 0)
+                evicted, to_add, over_budget = newest_that_fit(plan, candidates, to_add, slots)
+                if evicted:
+                    logging.info(f"The URL quota is full: the {len(evicted)} oldest indicators will be "
+                                 f"retired to make room for newer ones.")
+                    plan.evicted, plan.remove = evicted, True
+                    free = room(True)
+                if over_budget:
+                    logging.warning(f"The custom URL quota holds the newest {max(0, slots)} indicators; "
+                                    f"the {len(over_budget)} new ones older than all of them are not added.")
+                    write_rejected("custom URL quota full", over_budget)
+                quota_full = True
+            elif len(to_add) > budget:
+                over_budget, to_add = to_add[budget:], to_add[:budget]
+                logging.warning(f"The custom URL quota leaves room for {budget} new indicators; "
+                                f"the {len(over_budget)} oldest new indicators are not added.")
+                write_rejected("custom URL quota full", over_budget)
+                degraded.append(f"{len(over_budget)} indicators skipped: custom URL quota full")
+        if to_add or plan.remove:
+            # ZIA may have gained pending changes since the start (someone began editing).
+            status, zs_token = get_status(zs_token)
+            if status != "ACTIVE" and not activate_pending_changes:
+                return self.stop_for_pending_changes(deleted, loop)
+        removals = (plan.stale + plan.evicted) if plan.remove else []
+        seed = [SEED_URL] if plan.remove and not content.get('has_seed', True) else []
+        writes_before = zia.writes_maybe_applied
+        run_state.mark_started(category['id'], adds=seed + to_add, removes=removals)
+        try:
+            added, removed, sync_degraded, zs_token = self.sync(zs_token, category, plan, to_add, free)
+        except Exception as err:
+            if zia.writes_maybe_applied == writes_before:
+                run_state.mark_finished()  # nothing was changed: no leftovers to recognize later
+            else:
+                # Activate what this run changed so far, as the next run would at its
+                # start: a record left behind could later pass someone else's changes
+                # off as the bridge's own. The order of the sync keeps every step
+                # safe to activate.
+                logging.error(f"The run failed part way ({err}); activating what it changed so far.")
+                try:
+                    save_changes(zs_token)
+                except Exception as again:
+                    logging.error(f"Activating failed too ({again}); state/run_state.json is kept, so "
+                                  f"the next run can recognize and activate these changes.")
+            raise
+        # (Interrupted by a signal, the record is kept: the next run activates the
+        # changes if they show in the category, and drops the record if not.)
+        run_state.mark_finished()
+        if quota_full:
+            # Retired indicators that came back into room ZIA's refusals left are in.
+            left_out = len(over_budget) + (len(plan.evicted) - removed['refilled'] if removed else 0)
+            if left_out > 0:
+                degraded.append(f"{left_out} indicators from Falcon are not in the category: custom URL "
+                                f"quota full (the newest that fit are)")
+        degraded += sync_degraded
+        if removed and removed['rejected']:
+            logging.warning(f"{removed['rejected']} indicators could not be removed and stay in the "
+                            f"category; see logs/rejected_log/.")
+        if not candidates:
+            degraded.append("no usable indicators from Falcon")
         end = int(time.time())
         loop_delta = convert(end - start)
         total_delta = convert(end - self.start_time)
-        added = added or {'pushed': 0, 'rejected': 0, 'quota_skipped': 0}
-        # "attempted" is what was sent to ZIA; "pushed" is what ZIA accepted.
+        n_removed = removed['pushed'] if removed else 0
+        readded = removed['readded'] if removed else 0
+        retired = f", {len(plan.evicted)} oldest retired to make room" if plan.evicted else ""
+        in_chunks = f" ({added['unisolated']} set aside in whole chunks)" if added['unisolated'] else ""
         logging.info(f"Finished loop {loop}! Time elapsed: {loop_delta};\n"
                      f"Total run time: {total_delta};\n"
-                     f"Indicators attempted: {len(ingestable['urls'])};\n"
-                     f"Indicators pushed: {added['pushed']};\n"
-                     f"Indicators rejected: {amount_rejected + added['rejected']};\n"
-                     f"Indicators skipped, URL quota full: {added['quota_skipped']};\n"
-                     f"Previous indicators removed: {removed['pushed'] if removed else 0};\n")
+                     f"Indicators from Falcon: {len(indicators)} ({len(candidates)} distinct, {n_unusable} unusable);\n"
+                     f"Already in the category: {len(plan.keep)};\n"
+                     f"New: {len(plan.new)} ({n_flagged} already flagged by Zscaler, skipped);\n"
+                     f"Indicators pushed: {added['pushed']} of {len(to_add)};\n"
+                     f"Indicators rejected by ZIA: {added['rejected']}{in_chunks};\n"
+                     f"Indicators skipped, URL quota full: {len(over_budget) + added['quota_skipped']};\n"
+                     f"Removed: {n_removed} of {len(plan.stale) + len(plan.evicted)} "
+                     f"({len(plan.stale)} stale{retired})"
+                     f"{f'; {readded} added back' if readded else ''};\n")
         for reason in degraded:
             logging.warning(f"Degraded run: {reason}. See logs/rejected_log/.")
 
@@ -173,9 +416,36 @@ class IntelBridge():
             sys.exit(1 if degraded else 0)
 
         logging.info(f"Looping enabled. Sleeping for 12 hours...Next update:{next_hour()}.\n")
-        time.sleep(60 * 60 * 12)
-        return deleted, loop + 1
+        return CYCLE_SECONDS
 
+    def _wait_for_active(self, token):
+        """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation. returns: token"""
+        waited = 0
+        status, token = get_status(token)
+        while status != "ACTIVE" and waited < STATUS_LAG_SECONDS:
+            time.sleep(STATUS_POLL_SECONDS)
+            waited += STATUS_POLL_SECONDS
+            status, token = get_status(token)
+        return token
+
+    def stop_for_pending_changes(self, deleted, loop):
+        """Stop this cycle without changing or activating anything: someone else's changes are pending.
+        returns: seconds to wait before trying again (looping mode)
+        """
+        logging.error(
+            "ZIA has changes pending that this bridge cannot tell are its own (an admin editing in the "
+            "portal, another API client, or a bridge run that stopped more than "
+            f"{run_state.MAX_UNFINISHED_AGE_SECONDS // 86400} days ago). The bridge is not changing or "
+            "activating anything now. Activate or discard those changes in the ZIA Admin Portal, or, if "
+            "this ZIA admin is used only by the bridge, set [ZSCALER] activate_pending_changes = true "
+            "(and restart the bridge if it is looping). "
+            "This cannot fully protect those changes: in tests, when a session of an admin ended "
+            "(logout, and apparently expiry), ZIA activated that admin's other live sessions' pending "
+            "changes, and this run's own session will expire. Give the bridge its own ZIA admin.")
+        if(chron == 1):
+            sys.exit(1)
+        logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
+        return PENDING_RETRY_SECONDS
 
     def start(self):
         """Starts the main runtime loop (etl_loop)
@@ -184,7 +454,13 @@ class IntelBridge():
         deleted = False
         loop = 1
         while(True):
-            falcon = cs_auth()
-            zs_token = zs_auth()
-            deleted, loop = self.etl_loop(falcon, zs_token, deleted, loop)
-                
+            try:
+                deleted, loop = self.etl_loop(None, None, deleted, loop)
+            except Exception:
+                if(chron == 1):
+                    raise
+                # Looping mode is meant to run unattended: one failed cycle (an outage
+                # that outlasts the retries) must not end it.
+                logging.exception(f"Loop {loop} failed; trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
+                time.sleep(PENDING_RETRY_SECONDS)
+                loop += 1

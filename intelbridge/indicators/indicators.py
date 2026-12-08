@@ -106,10 +106,10 @@ def request(headers, api_url, deleted):
     return response
 
 def get_indicators(falcon, deleted):
-    """Builds Falcon API HTTP request and returns new indicators
-    token - Falcon API Auth token
-    deleted - boolean for deleted or new indicators
-    returns: unformatted list of indicators
+    """Pulls the high-confidence indicator IDs from Falcon (see get_all_indicators)
+    falcon - authenticated Falcon API client
+    deleted - boolean for deleted or new indicators (unused: new indicators are pulled)
+    returns: (indicator IDs, whether the pull completed)
     """
     return get_all_indicators(falcon)
 
@@ -324,7 +324,11 @@ def get_all_indicators(falcon):
         falcon: An authenticated falconpy APIHarness.
 
     Returns:
-        A list of at most `limit` unique indicator IDs.
+        (at most `limit` unique indicator IDs, complete). complete is False when the
+        pull stopped before `limit` without the API reporting that nothing remains
+        (a repeated or empty page, a missing Next-Page header, or no "total" in the
+        reply): a shortened pull must not be used to remove indicators (see
+        zscaler.sync).
 
     Raises:
         RuntimeError: If the API returns an error that retrying can't fix, or keeps
@@ -336,6 +340,7 @@ def get_all_indicators(falcon):
     indicators_list = []
     seen = set()
     failures = 0
+    complete = True
     while len(indicators_list) < limit:
         params["limit"] = min(1000, limit - len(indicators_list))
         returned = falcon.command("QueryIntelIndicatorIds", parameters=params)
@@ -351,20 +356,33 @@ def get_all_indicators(falcon):
                 continue
             raise error
         failures = 0
-        body = returned["body"]
+        body = returned.get("body") or {}
         resources = body.get("resources") or []
         new = [r for r in resources if r not in seen]
         seen.update(new)
         indicators_list.extend(new)
-        total = body.get("meta", {}).get("pagination", {}).get("total")
+        total = ((body.get("meta") or {}).get("pagination") or {}).get("total")
+        if not isinstance(total, int) or isinstance(total, bool):
+            total = None
         logging.info(f"Retrieved: {len(indicators_list)}, Remaining: {total}")
         next_page = (returned.get("headers") or {}).get("Next-Page")
+        if len(indicators_list) >= limit:
+            break
+        # "total" counts the indicators from this page on, so on the real last
+        # page it is no larger than the page itself. A reply without it (the API
+        # has always sent it) can't show that nothing remains.
+        last_page = total is not None and total <= len(resources)
         if not new:
-            break  # nothing new on this page: stop rather than re-request it
+            # Nothing new on this page: stop rather than re-request it. That is the
+            # end only if the API also says nothing remains.
+            complete = not resources and total == 0
+            break
         if not next_page:
             logging.info("Missing Next-Page header")
+            complete = last_page
             break
         params = _next_page_params(next_page)
 
-    logging.info(f"Total indicators retrieved: {len(indicators_list)}")
-    return indicators_list[:limit]
+    logging.info(f"Total indicators retrieved: {len(indicators_list)}"
+                 + ("" if complete else " (pull ended early)"))
+    return indicators_list[:limit], complete
