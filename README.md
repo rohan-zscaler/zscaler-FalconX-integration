@@ -30,7 +30,7 @@ pip3 install -r requirements.txt
 ## Configure
 Input your configurations in config.ini. Do not use quotes or ticks for any of these values. Values are read literally: a `%` in a password or secret is written as a single `%`.
 
-Most of the fields are self-explanatory, but be sure to put some thought into the LIMIT field. This field determines how many malicious URLs the Intel Bridge will maintain in your ZIA tenant. Zscaler offers different subscription tiers with varying maximum custom URLs (from 25K to 275K). Consider this, as well as your existing custom URL categories when you choose a value, as going over the limit will cause runtime errors. So for example, if you have a limit of 25K, and are already using 10K in another URL category, consider a value like 14000. That way, you won't go over the limit, and you leave yourself some wiggle room.
+Most of the fields are self-explanatory, but be sure to put some thought into the LIMIT field. This field determines how many malicious URLs the Intel Bridge will maintain in your ZIA tenant. Zscaler offers different subscription tiers with varying maximum custom URLs (from 25K to 275K). Consider this, as well as your existing custom URL categories when you choose a value: when the quota is full, the category holds the newest indicators that fit, and every run reports the rest and exits with status 1 until `limit` or the quota changes. So for example, if you have a limit of 25K, and are already using 10K in another URL category, consider a value like 14000. That way, you won't go over the limit, and you leave yourself some wiggle room.
 
 
 ```ini
@@ -39,21 +39,24 @@ client=Your Falcon API Client ID
 secret=Your Falcon API Client Secret
 type=Type of indicators to push (ex: url, domain Default url)
 base_url=Your Falcon API Base URL (ex: https://api.crowdstrike.com)
-limit=Number of indicators to maintain (Max: 275,000 Default 10,000)
+limit=Number of indicators to maintain (Max: 275,000; required; the template uses 10000)
 [ZSCALER]
 hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https://zsapi.zscalerthree.net))
 username=Your ZIA Username
 password=Your ZIA Password
 token=Your ZIA API token
 lookup_interval=Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour)
+lookup_cache_days=Optional. Days to remember each URL lookup result (Default 7; 0 turns the cache off)
+skip_zscaler_flagged=Optional. true skips URLs that Zscaler already flags as malicious (Default true); false pushes every indicator and makes no lookups
+activate_pending_changes=Optional. Default false: if ZIA has pending changes that the bridge didn't make (when a run starts, or just before its first write), the run stops without changing or activating anything. Set true only if this ZIA admin is used by the bridge alone
 [CHRON]
-disable_loop=Change this value to 1 if you are running the Intel Bridge via Chron job. This will force the program to quit after running. (Default 0, looping enabled)
+disable_loop=Change this value to 1 if you are running the Intel Bridge via Chron job. This will force the program to quit after running. (Required; 0 loops, as the template has it)
 [LOG]
-log_indicators=Change this value to 1 for indicators to be logged in logs/data_log as they are deleted and loaded.
+log_indicators=Change this value to 1 for indicators to be logged in logs/data_log as they are deleted and loaded. (Required)
 [HTTP]
 connect_timeout=Seconds allowed to establish a connection (Default 10)
 read_timeout=Seconds allowed to wait for a response (Default 120)
-max_retries=Retries after a connection error, timeout or URL lookup error; 0 disables retrying (Default 5)
+max_retries=Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon; 0 disables retrying (Default 5)
 retry_backoff=Seconds before the first retry; the wait doubles on each retry (Default 30)
 ```
 
@@ -64,57 +67,119 @@ With Python 3.10+ installed:
 python3 intelbridge
 ```
 
-With `disable_loop=1`, the process exits with status 0 after a clean run and status 1 after a degraded one. A run is degraded when:
-- the URL quota was full;
-- indicators were set aside without finding the offending URL;
-- previous indicators could not be removed;
-- the new indicator set was empty or much smaller than the category.
+Run it from the directory that holds `config.ini` (under cron, `cd` there first): `logs/` and `state/` are found relative to it. `state/` must be writable and must persist between runs (in a container, put it on a volume). It is readable only by the user running the bridge and holds:
+- `lookup_cache.json`: recent URL lookup results.
+- `last_run.json`: the number of distinct indicators in the last trusted Falcon pull and the `limit` it was pulled with, and, while Falcon returns a much smaller feed, since when.
+- `run_state.json`: present only while a run has changes that aren't activated yet, with a few of the URLs it was about to add and remove. A run that fails part way activates what it has changed so far, so this file outlives a run only when that activation fails too, or when the run is killed.
+- `lock`: held from signing in to activating, so two runs started from the same directory can't overlap. It is not held while looping mode waits between cycles. It needs `fcntl` (Linux, macOS) and a filesystem that supports it; otherwise a warning is logged and runs aren't locked.
 
-Each reason is logged as a WARNING, so cron or a scheduler can alert on it.
+Deleting `lookup_cache.json` or `last_run.json` is safe; the next run looks indicators up again, or compares what the category would hold with what it holds now. Don't delete `run_state.json` while ZIA shows pending changes: it's how the next run recognizes them as the bridge's own (it checks that some of the writes it describes show in the category), so it can activate them. It is trusted for 2 days; after that, pending changes are treated as someone else's.
+
+**Use a dedicated ZIA admin for the bridge.** Activating pushes live at least all of that admin's pending changes. In tests, ending one of the admin's sessions also activated the admin's other live sessions' pending changes; this was seen for logout, and apparently for expiry too. Only one admin was tested, so whether activation, or the bridge's check for pending changes, covers other admins is unknown. If people use the bridge's admin account in the portal, their unfinished edits can go live together with the bridge's changes. The bridge stops when it sees pending changes it didn't make (`activate_pending_changes`), but its own session still ends, so this check can't fully protect them. Nor can it tell its leftovers apart from changes made on top of them: if an admin activates a stopped run's changes and starts other edits before the bridge runs again, the next run activates those edits too.
+
+With `disable_loop=1`, the process exits with status 0 after a clean run and with status 1 when:
+- the run was degraded:
+  - indicators from Falcon are not in the category because the URL quota is full (the newest that fit are);
+  - indicators were set aside without finding the offending URL;
+  - stale indicators were kept because the Falcon pull couldn't be trusted (see step 7 below);
+  - indicators missing after a removal had to be added again, or the category's seed URL couldn't be restored;
+- the run stopped because of pending changes it can't tell are its own (logged as ERROR);
+- another run was in progress (`state/lock`);
+- an error stopped the run (an outage that outlasted the retries, refused credentials, and so on).
+
+Stale indicators that ZIA refuses to remove are logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
+
+Don't use a supervisor that restarts the bridge at once after a failure (systemd `Restart=`, a container restart policy): the failed run's session is still open, and when it expires ZIA activates the new run's unfinished changes. Schedule runs with cron, or use looping mode.
+
+# How a run works
+
+1. **Pull** up to `limit` high-confidence indicators from Falcon, newest first, before signing in to ZIA: a Falcon problem stops the run before anything changes in ZIA. The pull counts as complete only when it reaches `limit` or Falcon reports that nothing remains.
+2. **Check for pending changes.** If ZIA shows pending changes (any status but `ACTIVE`) that aren't left over from the bridge's own unfinished run, the bridge stops. It creates the category only when nothing else is pending. A just-created category, or an earlier run's leftovers, is activated at once, and the run waits (up to 30 seconds) for `/status` to show it, so the rest of the run is an ordinary one. A run started within 5 minutes of one that stopped reads `/status` again 30 seconds later, since a write can take a few seconds to show.
+3. **Normalize** each indicator to one canonical entry, then merge duplicates:
+   - An IP address becomes the bare IP, meant to block that server on every port.
+   - A domain URL becomes host/path?query, without scheme, credentials, port or fragment.
+   - Everything is lower case, as ZIA's URL format guidelines require.
+   - As browsers do: a backslash before the query is read as `/`, tabs and newlines are removed, `.`/`..` segments (also `%2e`) are resolved, and `host?q` becomes `host/?q`.
+   - Non-ASCII hosts become punycode; non-ASCII and other unsafe characters in paths and queries are percent-encoded (a few that browsers send as they are, such as `[` and `|`, are encoded too).
+
+   These are not pushed, and the reason is logged:
+   - IPs that aren't publicly routable: RFC 1918, loopback, link-local, carrier-grade NAT, documentation and reserved ranges, multicast (also when written with fullwidth or other non-ASCII digits).
+   - IPv6 addresses.
+   - Ambiguous numeric hosts such as `010.1.1.10` or `0x7f.1`.
+   - Invalid hostnames, and schemes without `//` such as `mailto:`, which name no web host.
+   - File indicators.
+   - URLs that ZIA refuses: HTML content after decoding, firewall triggers (also percent-encoded), longer than 1,024 characters.
+   - Undecodable input.
+4. **Compare** with the category. Indicators already in it are left alone: they're not removed and re-added, so they stay in force throughout. Entries no longer in the feed, or not in the canonical form, are **stale**; feed indicators not in the category are **new**.
+5. **Look up** only the new indicators. Those Zscaler already flags are skipped, and results are cached for `lookup_cache_days`.
+6. **Add the new indicators that fit in the free URL quota**, newest first.
+7. **Remove the stale indicators**, but only if the pull is trustworthy: complete, not empty, and at least half the size of the last trusted pull (scaled down if `limit` was lowered). Before any pull is recorded, what the category would hold for the feed after this run must be at least half of what it holds now. Otherwise they're kept and the run is marked degraded. A much smaller feed is accepted as the feed's new size after three such pulls over at least 24 hours; an empty pull never is.
+8. **Add the remaining new indicators** into the room the removals freed. If the quota is full, the category keeps the newest indicators that fit, kept and new alike: older kept ones are retired and older new ones left out, so a feed larger than the quota settles instead of changing every run. Room that ZIA's refusals leave unused goes back to the retired ones.
+9. **Check** that a removal took nothing that should stay: the category is read back, and anything missing is added again.
+10. **Activate**, if anything changed.
+
+Adding before removing means that when the first run after an upgrade rewrites existing entries into the canonical form, their threats stay covered even if the run stops partway, provided ZIA matches the canonical form as it did the old one (see "Not verified" below). The exception is when the URL quota has no room to spare; then additions have to wait for removals.
 
 # Patch Notes
 
 **Reliability fixes**
 
 - **Category creation works.** The create request no longer sends `"id": 0`, which ZIA rejects with `400 Request body is invalid.` (#40).
-- **The live category is never emptied by a bad run.**
-  - If there are no new indicators, nothing is removed or activated.
-  - If the new set is less than half the size of the category, the new indicators are added and the previous ones are kept.
+- **A bad Falcon pull can't empty the category.**
+  - If Falcon returns no usable indicators, nothing is removed.
+  - A pull that is incomplete, or less than half the size of the last trusted one, adds its new indicators and keeps the previous ones. An empty pull never lowers that baseline.
   - If URLs had to be set aside in bulk, the removed indicators are added back before activating.
 - **A URL that ZIA refuses no longer stops the run.**
-  - Before pushing, HTML character references such as `&amp;` are decoded (#44). URLs that ZIA is known to refuse are filtered out: `<` or `>`, script-like content, backslashes, and more than 1,024 characters.
+  - Before pushing, HTML character references such as `&amp;` are decoded (#44), `<` and `>` are percent-encoded and a backslash is read as `/`. URLs that ZIA is known to refuse are filtered out: script-like content (also percent-encoded), references still present after one decode, and more than 1,024 characters.
   - If ZIA still rejects a push, the bridge narrows it down to the offending URLs, sets those aside and pushes the rest.
   - A full URL quota is filled with what fits, and the rest is reported.
 - **One ZIA session per run.** The bridge signs in again only after ZIA reports that the session has ended, and activates in that same session. Before, a session that timed out from inactivity before activation (for example during a long Falcon pull at a high `limit`) left the run's changes unactivated.
-- **Falcon API errors stop the run with a message.** Previously the bridge called the API in a loop. Paging follows the API's `Next-Page` header exactly, so no indicators are skipped at page boundaries.
+- **Falcon API errors stop the run with a message.** Previously the bridge called the API in a loop. In looping mode the bridge logs the error and tries again in an hour. Paging follows the API's `Next-Page` header exactly, so no indicators are skipped at page boundaries.
 - **URL lookups are faster.** They are paced at 10 seconds instead of 60, so 1,000 URLs take under 2 minutes. Lookup failures no longer drop indicators.
 - **Looping waits 12 hours between cycles.** It used to wait 16.7 minutes.
-- **Better filtering.** Private-address filtering uses the real RFC 1918 ranges. Non-ASCII indicators are rejected instead of being silently altered.
+- **Better filtering.** Private-address filtering uses the real RFC 1918 ranges. Non-ASCII hosts are converted to punycode and non-ASCII paths are percent-encoded, instead of being silently stripped.
+- **Runs can't overlap, and a failed run leaves nothing half-done pending.** A lock in `state/` is taken before signing in. A run that fails part way activates what it has changed so far (every step of the sync is safe to activate). If it can't, or it is killed, it leaves a record, so the next run recognizes the pending changes as its own and activates them first. When the quota is full this can briefly make fewer indicators live: retired ones are gone before their replacements are added.
+- **Falcon is pulled before ZIA is touched.** A wrong Falcon secret or a missing scope no longer leaves a half-created category behind.
 
 **Upgrade notes**
 
-- **`%%` in config.ini.** If you wrote `%%` there to work around a crash, change it back to `%`.
-- **URL lookups use most of ZIA's documented `/urlLookup` budget.** About 360 of the documented 400 calls per hour go to lookups while they run. Other API clients that use the same ZIA admin account may see rate limiting during that time. Raise `lookup_interval` to leave them more room.
-- **Exit status.** With `disable_loop=1`, a degraded run exits with status 1. It used to exit with 0.
-- **Rejected-URL log.** `logs/rejected_log/` is now appended to, with one line per reason or batch. Before, only the day's last batch was kept.
+- **First run migrates the category.** It rewrites existing entries in the canonical form:
+  - lower case;
+  - `host/` becomes `host`;
+  - fragments are dropped;
+  - IP port and path variants become the bare IP.
+
+  Entries not in canonical form count as stale, so the first run removes and adds more than usual. On a 2,000-indicator sample, 470 of the category's 1,276 entries (37%) were stale on the first run, mostly `host/` → `host` and case changes.
+
+  New forms are added before old ones are removed, as far as the quota allows. Later runs only change what the feed changes.
+- **Stops on pending changes.** By default, a run now stops when ZIA has pending changes the bridge didn't make. See `activate_pending_changes`.
+- **`%%` in config.ini.** If you wrote `%%` to work around a crash, change it back to `%`.
+- **URL lookups use most of ZIA's documented budget.** While they run, they use about 360 of the 400 `/urlLookup` calls per hour that ZIA documents. Only new indicators are looked up, and recent results are cached. Raise `lookup_interval` if other API clients use the same admin.
+- **Exit status.** With `disable_loop=1`, a degraded or stopped run exits with status 1.
+- **Not verified against real traffic.** ZIA's API can't confirm how its URL matching treats:
+  - case in paths (for example GitHub raw paths);
+  - query strings;
+  - bare-IP entries for every port.
+
+  The canonical form follows ZIA's documented URL format guidelines.
 
 **URL Lookup**
 
-Each candidate URL is checked with ZIA's `/urlLookup`. URLs that Zscaler already flags with a security alert are skipped, since Zscaler's own threat categories cover them. Everything else is pushed to your custom category.
+Each new indicator is checked with ZIA's `/urlLookup`. Indicators that Zscaler already flags with a security alert are skipped, because Zscaler's own threat categories cover them when your policy blocks those categories. If it doesn't, set `skip_zscaler_flagged = false` to push every indicator.
 
 **Logs**
 
-Rejected indicators are appended to `./logs/rejected_log/`, with the reason for each batch. After each run the log reports counts such as:
+Rejected and skipped indicators are appended to `./logs/rejected_log/`, with the reason for each batch. After each run the log reports counts like these (illustrative):
 
 ```
-Indicators attempted: 474;
-Indicators pushed: 474;
-Indicators rejected: 478;
+Indicators from Falcon: 1000 (864 distinct, 0 unusable);
+Already in the category: 395;
+New: 469 (230 already flagged by Zscaler, skipped);
+Indicators pushed: 239 of 239;
+Indicators rejected by ZIA: 0;
 Indicators skipped, URL quota full: 0;
-Previous indicators removed: 443;
+Removed: 70 of 70 (70 stale);
 ```
-
-"Attempted" is what was sent to ZIA, and "pushed" is what ZIA accepted. ZIA merges duplicate URLs, so the category can end up with fewer distinct entries than were pushed.
 
 
 # Support & Community Forums

@@ -6,3 +6,4 @@ logs/rejected_log/*.log
 .idea/*
 *__pycache__*
 *config.ini*
+state/
