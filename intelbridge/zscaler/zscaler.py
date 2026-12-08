@@ -501,8 +501,8 @@ def replace_without(token, category_id, drop):
 def get_status(token):
     """The activation status /status reports ("ACTIVE", "PENDING", ...) and the current token.
 
-    Only one admin was tested: whether it also shows other admins' pending
-    changes is not known.
+    It is tenant-wide: on the test tenant it showed another identity's pending
+    changes (an API client's to the legacy admin, and the other way round).
     """
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
                'cookie': "JSESSIONID=" + str(token)}
@@ -863,11 +863,28 @@ def put_chunks(indicators, url, headers, progress, token):
     return counts, token
 
 
+# An activation that ZIA answers with anything but ACTIVE is followed on /status,
+# every ACTIVATION_POLL_SECONDS for up to ACTIVATION_WAIT_SECONDS. Seen live:
+# while another identity (an admin, an API client) had pending changes it hadn't
+# activated, POST /status/activate answered INPROGRESS at once and /status stayed
+# PENDING for the 30-66 s watched; otherwise it answered ACTIVE after 2-4 s.
+# Whether the caller's changes are live after INPROGRESS is not known. The first
+# read waits too: /status can still show ACTIVE a few seconds after a write.
+ACTIVATION_WAIT_SECONDS = 30
+ACTIVATION_POLL_SECONDS = 5
+
+
 def save_changes(token, logout=True):
     """Posts to Zscaler API to activate changes made in current etl_loop
+
+    The activation counts only once ZIA shows ACTIVE, in its answer or on /status
+    within ACTIVATION_WAIT_SECONDS. Only then is the run record dropped; otherwise
+    a warning is logged and the record is kept for the next run.
+
     token - Zscaler API Auth token of the session that made the changes
     logout - False to keep the session for more calls
-    returns: (activation response, current token)
+    returns: (activation response, current token, "ACTIVE" if ZIA showed it, else
+              the last status /status showed)
     """
     logging.info(f"[Zscaler API] Activating changes")
     status_url = f"{zs_hostname}/api/v1/status"
@@ -893,13 +910,34 @@ def save_changes(token, logout=True):
         log_http_error(activate_response)
         raise
     activate = activate_response.json()
-    logging.info(f"[Zscaler API] Changes activated: {json.dumps(activate)}")
-    # Nothing of this run is pending any more: a record of it would later pass
-    # someone else's changes off as the bridge's own.
-    run_state.mark_finished()
+    answer = activate.get('status') if isinstance(activate, dict) else None
+    status, waited = answer, 0
+    if answer != "ACTIVE":
+        logging.info(f"[Zscaler API] Activation answered {json.dumps(activate)}; waiting up to "
+                     f"{ACTIVATION_WAIT_SECONDS} s for /status to show ACTIVE.")
+        while waited < ACTIVATION_WAIT_SECONDS:
+            time.sleep(ACTIVATION_POLL_SECONDS)
+            waited += ACTIVATION_POLL_SECONDS
+            status, token = get_status(token)
+            if status == "ACTIVE":
+                break
+    if status == "ACTIVE":
+        logging.info(f"[Zscaler API] Changes activated: {json.dumps(activate)}"
+                     + (f"; /status shows ACTIVE after {waited} s" if answer != "ACTIVE" else ""))
+        # Nothing of this run is pending any more: a record of it would later pass
+        # someone else's changes off as the bridge's own.
+        run_state.mark_finished()
+    else:
+        logging.warning(f"[Zscaler API] ZIA answered the activation with {answer or json.dumps(activate)}, and "
+                        f"/status still shows {status or 'nothing readable'} after {waited} s. Other admins' or "
+                        f"API clients' pending changes can hold an activation, so the bridge's changes may not "
+                        f"be live yet. Any run record (state/run_state.json) is kept.")
+    # Open question: whether to log out after an activation that didn't reach ACTIVE
+    # (a logout activates this admin's pending changes) waits for a probe of what
+    # INPROGRESS means. Until then it logs out either way, as before.
     if logout:
         try:
             zs_logout(token)
         except Exception as err:
             logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
-    return activate, token
+    return activate, token, status

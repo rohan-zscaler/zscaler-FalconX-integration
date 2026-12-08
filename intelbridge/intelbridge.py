@@ -285,8 +285,9 @@ class IntelBridge():
         if added['quota_skipped']:
             degraded.append(f"{added['quota_skipped']} indicators skipped: custom URL quota full")
         if changed:
-            # activate, in the same session that made the changes
-            _, token = save_changes(token)
+            # activate, in the same session that made the changes; the run record
+            # is dropped only if ZIA shows ACTIVE
+            _, token, _ = save_changes(token)
         else:
             logging.info("[Zscaler API] Nothing changed; nothing to activate.")
             # ZIA accepted none of this run's writes, so its record goes now: it
@@ -396,7 +397,8 @@ class IntelBridge():
             # created, an earlier run's unfinished changes, or (with
             # activate_pending_changes) someone else's. The rest of the run is then
             # an ordinary one: anything that becomes pending from here on stops it
-            # before its first write.
+            # before its first write. If ZIA doesn't show ACTIVE (other admins'
+            # pending changes can hold an activation), the run stops here.
             if self.dry_run:
                 activate_first = ("create the category and activate it" if content.get('created') else
                                   "activate a previous run's unfinished changes" if ours else
@@ -408,9 +410,12 @@ class IntelBridge():
                                     "its pending changes now.")
                 elif pending:
                     logging.warning("ZIA has pending changes from another session; activate_pending_changes "
-                                    "= true, so they are activated now.")
-                _, zs_token = save_changes(zs_token, logout=False)
-                zs_token = self._wait_for_active(zs_token)
+                                    "= true, so the bridge is trying to activate them now.")
+                _, zs_token, status = save_changes(zs_token, logout=False)
+                if status == "ACTIVE":
+                    status, zs_token = self._wait_for_active(zs_token)
+                if status != "ACTIVE":
+                    return self.stop_for_held_activation(deleted, loop, status, content.get('created'))
         current = content['urls']
         plan = plan_sync(candidates, current, complete)
         # Only URLs that aren't in the category yet are looked up.
@@ -502,9 +507,10 @@ class IntelBridge():
                     logging.error(f"Activating failed too ({again}); state/run_state.json is kept, so "
                                   f"the next run can recognize and activate these changes.")
             raise
-        # (Interrupted by a signal, the record is kept: the next run activates the
-        # changes if they show in the category, and drops the record if not.)
-        run_state.mark_finished()
+        # sync() has dropped the record if nothing changed or ZIA showed its activation
+        # as ACTIVE; otherwise the record stays for the next run. (Interrupted by a
+        # signal, it is kept too: the next run activates the changes if they show
+        # in the category, and drops the record if not.)
         if quota_full:
             # Retired indicators that came back into room ZIA's refusals left are in.
             left_out = len(over_budget) + (len(plan.evicted) - removed['refilled'] if removed else 0)
@@ -803,14 +809,16 @@ class IntelBridge():
         self._log_out_if_nothing_pending(token, status, "Preflight")
 
     def _wait_for_active(self, token):
-        """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation. returns: token"""
+        """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation.
+        returns: (the status /status last showed, token)
+        """
         waited = 0
         status, token = get_status(token)
         while status != "ACTIVE" and waited < STATUS_LAG_SECONDS:
             time.sleep(STATUS_POLL_SECONDS)
             waited += STATUS_POLL_SECONDS
             status, token = get_status(token)
-        return token
+        return status, token
 
     def stop_for_pending_changes(self, deleted, loop):
         """Stop this cycle without changing or activating anything: someone else's changes are pending.
@@ -827,6 +835,27 @@ class IntelBridge():
             "This cannot fully protect those changes: in tests, when a session of an admin ended "
             "(logout, and apparently expiry), ZIA activated that admin's other live sessions' pending "
             "changes, and this run's own session will expire. Give the bridge its own ZIA admin.")
+        return self._stopped()
+
+    def stop_for_held_activation(self, deleted, loop, status, created):
+        """Stop this cycle before its first write: activating what was pending didn't reach ACTIVE.
+        created - True if this run created the category (its one write so far)
+        returns: seconds to wait before trying again (looping mode)
+        """
+        logging.error(
+            f"The pending changes could not be activated: /status still shows {status or 'nothing readable'}. "
+            "Most likely another ZIA admin or API client has pending changes it hasn't activated, which can "
+            "hold an activation. "
+            + ("This run created the category and wrote nothing else. " if created else
+               "Nothing was written this run. ") +
+            "The next run tries again; it can go on once those changes are activated or discarded in the ZIA "
+            "Admin Portal.")
+        return self._stopped()
+
+    def _stopped(self):
+        """End a cycle that stopped before syncing: exit 1 in a single run, else wait to try again.
+        returns: seconds to wait before trying again (looping mode)
+        """
         if chron == 1 or self.dry_run:
             sys.exit(1)
         logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")

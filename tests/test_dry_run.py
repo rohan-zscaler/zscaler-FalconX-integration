@@ -33,13 +33,13 @@ def snapshot(workdir):
 
 
 def dry(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), has_seed=True,
-        pending_at_start=False, exists=True, feed_ids=None):
+        pending_at_start=False, exists=True, feed_ids=None, hold=0):
     """One `--dry-run`, with the real validate_category. returns: (tenant, exit code)"""
     fake = fake or FakeZia(stored=set(current) | ({zs.SEED_URL} if has_seed else set()))
     pulled = feed_ids if feed_ids is not None else ids(feed)
     monkeypatch.setattr(ib.IntelBridge, "pull", lambda self, falcon, deleted: (pulled, complete))
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        tenant = Tenant(rsps, fake, flagged=flagged, pending=pending_at_start)
+        tenant = Tenant(rsps, fake, flagged=flagged, pending=pending_at_start, hold=hold)
         rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
 
         def lite(request):
@@ -326,7 +326,7 @@ ORIGINAL_LOOKUP = ib.look_up_indicators
 
 
 def go(monkeypatch, current, feed, dry_run, fake=None, exists=True, name="CrowdStrike", after_lookup=None,
-       flagged=()):
+       flagged=(), hold=0):
     """One run through start(), real or dry, with the real validate_category and create.
 
     after_lookup(tenant) runs once the URL lookups are done (someone acting in ZIA meanwhile).
@@ -337,7 +337,7 @@ def go(monkeypatch, current, feed, dry_run, fake=None, exists=True, name="CrowdS
     monkeypatch.setattr(ib.IntelBridge, "pull", lambda self, falcon, deleted: (ids(feed), True))
     there = {"exists": exists}
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        tenant = Tenant(rsps, fake, flagged=flagged)
+        tenant = Tenant(rsps, fake, flagged=flagged, hold=hold)
         rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
 
         def lite(request):
