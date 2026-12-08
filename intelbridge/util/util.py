@@ -8,6 +8,7 @@ import email.utils
 import json
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, TypeVar
@@ -26,6 +27,8 @@ SENSITIVE_FIELDS = frozenset({
     "password", "apikey", "api_key", "token", "access_token", "refresh_token",
     "secret", "client_secret", "jsessionid", "username",
 })
+# Shown in place of the hidden part of an identifier (masked()).
+MASK = "****"
 # Delay used when a 429 response has no usable Retry-After header.
 DEFAULT_RETRY_AFTER_SECONDS = 60
 # Optional config.ini section holding timeout and retry settings.
@@ -160,12 +163,34 @@ def wait_before_retry(failures: int, settings: HttpSettings, error: Exception) -
 
 
 
+def masked(value: str) -> str:
+    """An identifier shortened for logs: the domain of a user name, or the last 4 characters of an ID.
+
+    Enough to tell which credentials a run used, not enough to reuse them. A value
+    without "@" shorter than 12 characters shows nothing.
+    """
+    value = str(value)
+    if "@" in value:
+        return MASK + "@" + value.rsplit("@", 1)[1]
+    return MASK + (value[-4:] if len(value) >= 12 else "")
+
+
+def _private(path, flags):
+    """os.open for log files: a file it creates is readable only by its owner, like those in state/."""
+    return os.open(path, flags, 0o600)
+
+
 def start_log():
     """Utility method for configuring logger
     returns: configured logging object
     """
+    # An empty volume mounted on logs/ (Docker) lacks the subdirectories; a write
+    # to the rejected log would then stop the run.
+    for d in ("logs", "logs/data_log", "logs/rejected_log"):
+        os.makedirs(d, mode=0o700, exist_ok=True)
     date_time = time.strftime("%Y-%m-%d-%H_%M_%S", time.gmtime())
     file = f"logs/{date_time}_intel_bridge_log.log"
+    os.close(_private(file, os.O_WRONLY | os.O_CREAT | os.O_APPEND))   # FileHandler appends to it
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(message)s',
         datefmt='%m/%d/%Y %I:%M:%S %p',
@@ -396,10 +421,9 @@ def write_data(entry, deleted):
     deleted_indicators_data = f"logs/data_log/data_deleted"
     data_file = new_indicators_data if not deleted else deleted_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d-%H_%M_%S", time.gmtime()) +".log"
-    f = open(data_file, 'w')
-    f.write(f"{entry}")
-    f.close()
-    return    
+    with open(data_file, 'w', opener=_private) as f:
+        f.write(f"{entry}")
+    return
 
 def write_rejected(message, entry):
     """Appends rejected URLs to the day's rejected-URL log.
@@ -411,6 +435,6 @@ def write_rejected(message, entry):
     rejected_indicators_data = f"logs/rejected_log/data_rejected"
     data_file = rejected_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d", time.gmtime()) +".log"
-    with open(data_file, 'a') as f:
+    with open(data_file, 'a', opener=_private) as f:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}: {message}: {entry}\n")
     return

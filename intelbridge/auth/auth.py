@@ -7,7 +7,7 @@ import configparser
 import requests
 import time
 import json
-from util.util import load_http_settings, log_http_error, retry_after_seconds, wait_before_retry
+from util.util import load_http_settings, log_http_error, masked, retry_after_seconds, wait_before_retry
 from falconpy import APIHarness
 
 
@@ -30,7 +30,7 @@ def cs_auth():
     """Returns a new Falcon API Auth Token, hot off the press
     returns: Falcon API Auth token
     """
-    logging.info(f"Authenticating client {cs_client} to Falcon API")
+    logging.info(f"Authenticating client {masked(cs_client)} to Falcon API")
     # url = f"{cs_base_url}/oauth2/token"
     # data = f"client_id={cs_client}&client_secret={cs_secret}"
     # headers = {'content-type': 'application/x-www-form-urlencoded'}
@@ -80,7 +80,7 @@ def zs_auth():
 
     returns: Zscaler API Auth token
     """
-    logging.info(f"Authenticating user {zs_username} to Zscaler API")
+    logging.info(f"Authenticating user {masked(zs_username)} to Zscaler API")
     url = f"{zs_hostname}/api/v1/authenticatedSession"
     headers = {'Content-Type': 'application/json','cache-control': "no-cache"}
     failures = 0
@@ -128,7 +128,7 @@ def zs_logout(token):
     token: Zscaler API Auth token
     returns: HTTP response status
     """
-    logging.info(f"Logging out user {zs_username} from Zscaler API")
+    logging.info(f"Logging out user {masked(zs_username)} from Zscaler API")
     url = f"{zs_hostname}/api/v1/authenticatedSession"
     headers = {'Content-Type': 'application/json',
                'cache-control': "no-cache",

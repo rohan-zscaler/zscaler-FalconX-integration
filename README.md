@@ -169,7 +169,9 @@ Each new indicator is checked with ZIA's `/urlLookup`. Indicators that Zscaler a
 
 **Logs**
 
-Rejected and skipped indicators are appended to `./logs/rejected_log/`, with the reason for each batch. After each run the log reports counts like these (illustrative):
+Each run writes its log to `./logs/`. Rejected and skipped indicators are appended to `./logs/rejected_log/`, with the reason for each batch. Log files are created readable only by the user running the bridge, like the files in `state/` (files from older versions keep their permissions). The log names the ZIA user only by its domain (`****@example.com`) and the Falcon client ID only by its last 4 characters. `logs/`, `logs/data_log/` and `logs/rejected_log/` are created if they are missing.
+
+After each run the log reports counts like these (illustrative):
 
 ```
 Indicators from Falcon: 1000 (864 distinct, 0 unusable);
