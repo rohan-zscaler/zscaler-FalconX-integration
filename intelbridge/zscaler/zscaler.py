@@ -138,6 +138,67 @@ def _path(url):
     return urlsplit(url).path
 
 
+def _refuse_writes_if_read_only(method, url):
+    """Raise, before anything is sent, for a request that isn't a read while READ_ONLY is set."""
+    if READ_ONLY and method != "GET" and not (method == "POST" and _path(url).endswith("/urlLookup")):
+        raise RuntimeError(f"[Zscaler API] Not sending {method} {_path(url)}: this run must not change "
+                           f"anything in ZIA.")
+
+
+def _send_once(method, path, token, **kwargs):
+    """One ZIA request for --preflight, sent once: no retries, and no new session on a 401.
+
+    A check that the admin may not make must not open more sessions: each one
+    left behind expires, and its expiry can activate pending changes.
+    returns: the response
+    """
+    url = f"{zs_hostname}/api/v1{path}"
+    _refuse_writes_if_read_only(method, url)
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'User-Agent': 'Zscaler-FalconX-Intel-Bridge-v2', 'cookie': "JSESSIONID=" + str(token)}
+    return requests.request(method, url, headers=headers, allow_redirects=False,
+                            timeout=http_settings.timeout, **kwargs)
+
+
+def check_lookup(token):
+    """For --preflight: the HTTP status /urlLookup answers for one URL (the seed)."""
+    return _send_once("POST", "/urlLookup", token, data=json.dumps([SEED_URL])).status_code
+
+
+def read_admin_role(token, login_name):
+    """For --preflight: this admin's role, where the admin may read administrator management.
+
+    The admin is found in GET /adminUsers by its login name (matched here, so the
+    name isn't sent in a query string), and its role in GET /adminRoles/lite.
+    On the tenant tested, /adminRoles/lite returned each role's id and name but
+    no permission fields, so preflight reports the role as not checked (SKIP).
+
+    returns: (the role's fields, with the admin's own isAuditor as 'adminIsAuditor', None)
+             or (None, why the role couldn't be read)
+    """
+    users = _send_once("GET", "/adminUsers?includeAuditorUsers=true&includeAdminUsers=true&pageSize=1000", token)
+    if users.status_code != 200:
+        return None, f"GET /adminUsers answered HTTP {users.status_code}"
+    try:
+        me = [u for u in users.json() or [] if isinstance(u, dict)
+              and str(u.get('loginName', '')).lower() == login_name.lower()]
+    except (ValueError, TypeError):
+        return None, "GET /adminUsers answered with something other than a list"
+    if not me or not isinstance(me[0].get('role'), dict):
+        return None, "this admin, or its role, isn't in the GET /adminUsers reply"
+    roles = _send_once("GET", "/adminRoles/lite", token)
+    if roles.status_code != 200:
+        return None, f"GET /adminRoles/lite answered HTTP {roles.status_code}"
+    try:
+        role = next((r for r in roles.json() or [] if isinstance(r, dict) and r.get('id') == me[0]['role'].get('id')),
+                    None)
+    except (ValueError, TypeError):
+        return None, "GET /adminRoles/lite answered with something other than a list"
+    if role is None:
+        return None, "this admin's role isn't in the GET /adminRoles/lite reply"
+    return {**role, 'adminIsAuditor': me[0].get('isAuditor')}, None
+
+
 def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
     """Send one ZIA API request, retrying the responses that a retry can fix.
 
@@ -169,9 +230,7 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
         RuntimeError: When fresh sessions keep being refused or a rate limit
             does not clear.
     """
-    if READ_ONLY and method != "GET" and not (method == "POST" and _path(url).endswith("/urlLookup")):
-        raise RuntimeError(f"[Zscaler API] Not sending {method} {_path(url)}: this run must not change "
-                           f"anything in ZIA.")
+    _refuse_writes_if_read_only(method, url)
     failures = 0
     conflicts = 0
     auth_retries = 0

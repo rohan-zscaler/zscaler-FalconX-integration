@@ -23,10 +23,14 @@ def parse_args(argv=None):
         prog="intelbridge",
         description="Sync CrowdStrike Falcon URL indicators into a ZIA custom URL category. Run it from the "
                     "directory that holds config.ini.")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="pull, plan, look up and budget one run as a real run would, report the plan and "
-                             "exit with the status a real run would have, without writing to ZIA, activating, "
-                             "or changing state/ (only new URL lookup results are cached)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="pull, plan, look up and budget one run as a real run would, report the plan and "
+                           "exit with the status a real run would have, without writing to ZIA, activating, "
+                           "or changing state/ (only new URL lookup results are cached)")
+    mode.add_argument("--preflight", action="store_true",
+                      help="check the Falcon and ZIA credentials, /status, the category, the URL quota and "
+                           "the ZIA admin's role, write nothing, and exit 0 if every check passes")
     return parser.parse_args(argv)
 
 
@@ -41,6 +45,8 @@ def main(argv=None):
     start_log()
     logging.info("Intel Bridge main routine starting...")
     intelbridge = IntelBridge(dry_run=args.dry_run)
+    if args.preflight:
+        sys.exit(intelbridge.preflight())
     intelbridge.start()
     return
 

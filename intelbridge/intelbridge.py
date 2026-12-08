@@ -19,21 +19,25 @@ intelbridge.py
 Main object in module; Handles intel bridge initialization and execution
 """
 import contextlib
+import dataclasses
 import logging
+import os
 import time
 import configparser
 import sys
 import indicators.indicators as ind
 from indicators.indicators import get_indicators, prepare_indicators #, write_data
 import zscaler.zscaler as zia
-from zscaler.zscaler import (SEED_URL, empty_counts, get_remaining_quota, get_status, look_up_indicators,
-                             push_indicators, read_category, save_changes, validate_category)
+from zscaler.zscaler import (SEED_URL, check_lookup, empty_counts, get_remaining_quota, get_status,
+                             look_up_indicators, push_indicators, read_admin_role, read_category, save_changes,
+                             validate_category)
 from zscaler.sync import SMALLER_PULL_ACCEPTED_AFTER_SECONDS, newest_that_fit, plan_sync
 from zscaler import run_state
 import util.util as utils
+import auth.auth as auth
 from auth.auth import cs_auth, zs_logout
-from auth.auth import zs_auth
-from util.util import config_flag, convert, next_hour, write_rejected
+from auth.auth import zs_auth, zs_username
+from util.util import config_flag, convert, masked, next_hour, write_rejected
 
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
@@ -79,6 +83,24 @@ def read_only():
         yield
     finally:
         zia.READ_ONLY = run_state.READ_ONLY = utils.READ_ONLY = False
+
+
+@contextlib.contextmanager
+def single_attempts():
+    """While it lasts, each ZIA request is sent once (--preflight).
+
+    No retries after a connection error, a timeout or a 5xx, and no new session
+    when ZIA ends one: a check that keeps failing then can't take minutes, or open
+    sessions whose expiry could activate pending changes. A 429 is still waited out.
+    """
+    saved = zia.http_settings, auth.http_settings, zia.MAX_AUTH_RETRIES
+    zia.http_settings = dataclasses.replace(zia.http_settings, max_retries=0)
+    auth.http_settings = dataclasses.replace(auth.http_settings, max_retries=0)
+    zia.MAX_AUTH_RETRIES = 0
+    try:
+        yield
+    finally:
+        zia.http_settings, auth.http_settings, zia.MAX_AUTH_RETRIES = saved
 
 
 class IntelBridge():
@@ -590,6 +612,142 @@ class IntelBridge():
                      + ". ZIA can still refuse URLs during a real run.")
         self._log_out_if_nothing_pending(token, status_now, "Dry run")
         sys.exit(code)
+
+    def preflight(self):
+        """--preflight: check that a run can work, changing nothing.
+
+        Checks state/ and logs/, the Falcon API client and its scope, the ZIA
+        sign-in, /status, the category, the URL quota, URL lookups (when runs make
+        them) and, where this admin may read it, the admin's role. Each check is
+        logged as PASS, WARN, FAIL or SKIP (not checked). Runs under read_only()
+        and holds the lock, like a run, since its ZIA session ending could activate
+        a running run's changes.
+        returns: exit status: 1 if a check failed, 75 if another run holds the lock, else 0
+        """
+        verdicts = []
+
+        def report(verdict, what, detail):
+            verdicts.append(verdict)
+            level = {"WARN": logging.WARNING, "FAIL": logging.ERROR}.get(verdict, logging.INFO)
+            logging.log(level, f"Preflight: {verdict} {what}: {detail}")
+        lock = run_state.RunLock()
+        try:
+            held = lock.acquire()
+        except OSError as err:
+            # Without the lock, a run may be in progress: this session's end could
+            # activate its changes. Nothing else is checked.
+            report("FAIL", "state/", f"can't create state/lock ({err}); nothing else is checked without it")
+            logging.info("Preflight: 0 passed, 0 warnings, 1 failed, 0 not checked.")
+            return 1
+        if not held:
+            logging.warning("Another Intel Bridge run is in progress in this directory (state/lock); not checking.")
+            return EXIT_LOCKED
+        try:
+            with read_only(), single_attempts():
+                self._preflight_checks(report)
+        finally:
+            lock.release()
+        counts = {v: verdicts.count(v) for v in ("PASS", "WARN", "FAIL", "SKIP")}
+        logging.info(f"Preflight: {counts['PASS']} passed, {counts['WARN']} warnings, {counts['FAIL']} failed, "
+                     f"{counts['SKIP']} not checked.")
+        return 1 if counts['FAIL'] else 0
+
+    def _preflight_checks(self, report):
+        """The checks of preflight(); report(verdict, what, detail) records each."""
+        logging.info(f"Preflight: category {zia.zs_url_category}, limit {ind.limit}, indicator type "
+                     f"{ind.cs_indicator_type}, {'single run' if chron == 1 else 'looping'} mode.")
+        for d in ("state", "logs/rejected_log", "logs/data_log"):
+            if os.path.isdir(d) and os.access(d, os.W_OK):
+                report("PASS", f"{d}/", "writable")
+            else:
+                report("FAIL", f"{d}/", "missing or not writable by this user")
+        try:
+            ok, detail = ind.check_falcon(cs_auth())
+        except Exception as err:
+            ok, detail = False, f"{type(err).__name__}: {err}"
+        if ok:
+            report("PASS", "Falcon API", f"the API client may read indicators; "
+                   f"{'an unknown number of' if detail is None else detail} high-confidence "
+                   f"{ind.cs_indicator_type} indicators (limit {ind.limit})")
+        else:
+            report("FAIL", "Falcon API", f"{detail}. The API client needs Indicators (Falcon Intelligence): Read.")
+        try:
+            token = zs_auth()
+        except Exception as err:
+            report("FAIL", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}: {type(err).__name__}: {err}")
+            for what in ("ZIA /status", "category", "URL quota", "URL lookup", "ZIA admin role"):
+                report("SKIP", what, "needs a ZIA session")
+            return
+        report("PASS", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}")
+        status = None
+        try:
+            status, token = get_status(token)
+            if status == "ACTIVE":
+                report("PASS", "ZIA /status", "ACTIVE: nothing is pending")
+            else:
+                report("WARN", "ZIA /status", f"{status}: changes are pending. A run now stops, unless they are "
+                       f"a previous run's that it can recognize (state/run_state.json) or "
+                       f"activate_pending_changes = true")
+        except Exception as err:
+            report("FAIL", "ZIA /status", f"{type(err).__name__}: {err}")
+        current = []
+        try:
+            category, token = validate_category(token, create=False)
+            if category is None:
+                report("PASS", "category", f"{zia.zs_url_category} doesn't exist yet; the first run creates it")
+            else:
+                current = category['content']['urls']
+                report("PASS", "category", f"{zia.zs_url_category} ({category['id']}), {len(current)} entries"
+                       + ("" if category['content'].get('has_seed', True)
+                          else "; its seed URL is missing, and a run restores it before removing"))
+        except Exception as err:
+            report("FAIL", "category", f"{type(err).__name__}: {err}")
+        try:
+            remaining, token = get_remaining_quota(token)
+            if remaining is None:
+                report("WARN", "URL quota", "couldn't be read; runs go on without a quota budget, adding first "
+                       "and letting ZIA refuse what doesn't fit")
+            elif remaining + len(current) < ind.limit:
+                report("WARN", "URL quota", f"{remaining} more URLs fit, so the category can hold at most "
+                       f"{remaining + len(current)} indicators, fewer than limit {ind.limit}. Once it is full it "
+                       f"holds the newest that fit, and runs exit with status 1")
+            else:
+                report("PASS", "URL quota", f"{remaining} more URLs fit")
+        except Exception as err:
+            report("FAIL", "URL quota", f"{type(err).__name__}: {err}")
+        if not zia.SKIP_ZSCALER_FLAGGED:
+            report("SKIP", "URL lookup", "skip_zscaler_flagged = false: runs make no lookups")
+        else:
+            try:
+                code = check_lookup(token)
+                if code == 200:
+                    report("PASS", "URL lookup", "POST /urlLookup answered HTTP 200")
+                elif code == 429 or code >= 500:
+                    report("WARN", "URL lookup", f"POST /urlLookup answered HTTP {code}; a run waits or retries")
+                else:
+                    report("FAIL", "URL lookup", f"POST /urlLookup answered HTTP {code}")
+            except Exception as err:
+                report("FAIL", "URL lookup", f"{type(err).__name__}: {err}")
+        try:
+            role, why = read_admin_role(token, zs_username)
+        except Exception as err:
+            role, why = None, f"{type(err).__name__}: {err}"
+        if role is None:
+            report("SKIP", "ZIA admin role", f"{why}. Whether this admin may edit URL categories and activate "
+                   f"shows only when a run writes")
+        elif role.get('isAuditor') or role.get('adminIsAuditor'):
+            report("FAIL", "ZIA admin role", f"{role.get('name')} is an auditor role, which can't change anything")
+        elif role.get('policyAccess') is None:
+            report("SKIP", "ZIA admin role", f"the role {role.get('name')} is found, but the reply doesn't show its "
+                   f"permissions. Whether this admin may edit URL categories and activate shows only when a "
+                   f"run writes")
+        elif role['policyAccess'] != "READ_WRITE":
+            report("WARN", "ZIA admin role", f"{role.get('name')} has policy access {role['policyAccess']}; "
+                   f"editing URL categories may need READ_WRITE")
+        else:
+            report("PASS", "ZIA admin role", f"{role.get('name')}, policy access {role['policyAccess']}")
+        status, token = self._status_before_logout(token)
+        self._log_out_if_nothing_pending(token, status, "Preflight")
 
     def _wait_for_active(self, token):
         """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation. returns: token"""

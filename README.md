@@ -70,6 +70,22 @@ With Python 3.10+ installed:
 python3 intelbridge
 ```
 
+## Preflight
+```bash
+python3 intelbridge --preflight
+```
+A preflight checks what a run depends on and writes nothing. Each check is logged as PASS, WARN, FAIL or SKIP (not checked):
+- `state/`, `logs/rejected_log/` and `logs/data_log/` are writable;
+- the Falcon API client is accepted and may read indicators (it reports how many high-confidence indicators of the configured `type` there are);
+- the ZIA sign-in works;
+- `/status`: pending changes are a warning, since a run would stop on them;
+- the category exists (or the first run will create it), and a `category_name` doesn't name someone else's category;
+- the URL quota can be read, and has room for `limit` indicators;
+- `/urlLookup` answers, when runs make lookups;
+- the ZIA admin's role, where the admin may read administrator management (`/adminUsers`, `/adminRoles/lite`): an auditor role fails, policy access other than `READ_WRITE` is a warning, and a reply that doesn't show the role's permissions is SKIP. On the tenant tested, `/adminRoles/lite` returned the role's name but not its permissions, so expect SKIP. Whether the admin may edit URL categories and activate can't be checked without writing, so a real run shows that.
+
+It exits with status 1 if any check failed, 75 if another run holds the lock, and 0 otherwise. It takes the lock like a run; if it can't create `state/lock`, it fails at once, without signing in to ZIA. It writes nothing to ZIA, to `state/` or to the rejected and data logs: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. At the end it reads `/status` again, and logs out only if nothing is pending, since a logout would activate pending changes; otherwise it leaves its session to expire. Each ZIA request is sent once, without the retries and new sessions a run uses: a check that keeps failing fails in seconds and leaves no extra sessions behind. A 429 is still waited out, and a `/urlLookup` that is rate limited or unavailable is a warning, since a run waits or retries.
+
 ## Dry run
 ```bash
 python3 intelbridge --dry-run
