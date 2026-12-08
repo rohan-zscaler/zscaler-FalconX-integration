@@ -242,10 +242,14 @@ class IntelBridge():
             _, token = save_changes(token)
         else:
             logging.info("[Zscaler API] Nothing changed; nothing to activate.")
-            try:
-                zs_logout(token)
-            except Exception as err:
-                logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
+            # ZIA accepted none of this run's writes, so its record goes now: it
+            # would otherwise pass for a run that stopped moments ago, and make the
+            # check below wait 30 s for changes that aren't there.
+            run_state.mark_finished()
+            # The lookups can take hours, and someone may have started editing as
+            # this admin meanwhile: a logout would activate their changes.
+            status, token = self._status_before_logout(token)
+            self._log_out_if_nothing_pending(token, status, "Run")
         return added, removed, degraded, token
 
     def etl_loop(self, falcon, zs_token, deleted, loop):

@@ -20,6 +20,7 @@ import intelbridge as ib
 import zscaler.zscaler as zs
 from conftest import ZIA
 from fake_zia import FakeZia
+from test_dry_run import go
 from test_update import AUTH, Tenant, ids, run, urls
 from zscaler import run_state
 
@@ -889,3 +890,61 @@ def test_a_record_a_little_in_the_future_still_counts_as_recent():
     import time
     run_state._write(run_state.RUN_STATE_FILE, {"category": "CUSTOM_01", "started": time.time() + 5})
     assert run_state.started_within(ib.RECENT_RUN_SECONDS)
+
+
+# --- a run with nothing to change ends its session only if nothing is pending -------------
+
+def someone_starts_editing(tenant):
+    tenant.pending = True                                    # the same admin, in the portal
+
+
+@pytest.mark.parametrize("plan", ["all new flagged", "nothing new"])
+def test_a_run_with_nothing_to_change_does_not_log_out_onto_changes_made_during_its_lookups(
+        monkeypatch, caplog, plan):
+    # A logout activates every pending change of this admin, from any of its sessions.
+    caplog.set_level("INFO")
+    current = urls(100, "old")
+    flagged = set(urls(10, "flagged"))
+    feed = current + sorted(flagged) if plan == "all new flagged" else current
+    tenant, code = go(monkeypatch, current, feed, dry_run=False, after_lookup=someone_starts_editing,
+                      flagged=flagged)
+    assert "LOGOUT" not in [e[0] for e in tenant.events], "the logout would activate someone else's changes"
+    assert tenant.actions() == [] and tenant.pending and code == 0
+    assert "Run: not logging out, since a logout would activate pending changes (/status: PENDING)" in caplog.text
+
+
+def test_a_run_whose_writes_were_all_refused_does_not_log_out_onto_an_edit_begun_meanwhile(monkeypatch):
+    current = urls(100, "old")
+    made = tenants(monkeypatch)
+
+    def refused_while_someone_edits(request):
+        made[0].pending = True                               # someone began editing after the run's check
+        named = ", ".join(json.loads(request.body)["urls"])
+        return 400, {}, json.dumps({"code": "INVALID_INPUT_ARGUMENT", "message": f"Invalid urls [{named}]"})
+    tenant, code = run(monkeypatch, current, current + urls(3, "new"), before_put=refused_while_someone_edits)
+    assert "ADD" in [e[0] for e in tenant.events] and "LOGOUT" not in [e[0] for e in tenant.events]
+    assert tenant.pending and "ACTIVATE" not in tenant.actions()
+
+
+def test_a_run_with_nothing_to_change_logs_out_at_once_when_nothing_is_pending(monkeypatch, no_sleep):
+    current = urls(100, "old")
+    tenant, code = run(monkeypatch, current, current)
+    assert [e[0] for e in tenant.events] == ["LOGOUT"] and code == 0
+    # Its own record of starting is no reason to wait: nothing of it is pending.
+    assert ib.STATUS_LAG_SECONDS not in no_sleep and run_state.unfinished() is None
+
+
+def test_a_run_with_nothing_to_change_does_not_log_out_if_status_cannot_be_read(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    current = urls(100, "old")
+    real, reads = zs.get_status, []
+
+    def fails_at_the_end(token):
+        reads.append(1)
+        if len(reads) > 1:
+            raise requests.exceptions.ConnectionError("connection reset")
+        return real(token)
+    monkeypatch.setattr(ib, "get_status", fails_at_the_end)
+    tenant, code = run(monkeypatch, current, current)
+    assert "LOGOUT" not in [e[0] for e in tenant.events] and code == 0 and len(reads) == 2
+    assert "(/status: unreadable)" in caplog.text

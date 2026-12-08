@@ -386,7 +386,8 @@ def test_a_dry_run_does_not_log_out_onto_changes_that_became_pending_while_it_ra
                               flagged=flagged)
     assert "LOGOUT" not in kinds(dry_tenant), "a logout would activate someone else's pending changes"
     # With writes planned, a real run stops before the first; with none, it reaches
-    # its end (and, as before this PR, logs out there).
+    # its end, and doesn't log out there either.
+    assert "LOGOUT" not in kinds(real)
     assert real_code == (1 if plan == "writes" else 0) and dry_code == real_code
 
 
