@@ -63,6 +63,7 @@ def no_network(monkeypatch):
     def refuse(*args, **kwargs):
         raise RuntimeError("tests must not open network connections")
     monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)  # no DNS lookups either
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +73,14 @@ def no_sleep(monkeypatch):
     slept = []
     monkeypatch.setattr(time, "sleep", lambda seconds: slept.append(seconds))
     return slept
+
+
+@pytest.fixture(autouse=True)
+def fresh_state():
+    """Every test starts with an empty state/ directory (no lookup cache, no run state)."""
+    shutil.rmtree(_workdir / "state", ignore_errors=True)
+    yield
+    shutil.rmtree(_workdir / "state", ignore_errors=True)
 
 
 @pytest.fixture

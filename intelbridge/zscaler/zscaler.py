@@ -12,7 +12,8 @@ import json
 import math
 from urllib.parse import urlsplit
 from auth.auth import zs_auth, zs_logout
-from util.util import (increment, load_http_settings, log_http_error,
+from zscaler import lookup_cache, run_state
+from util.util import (config_flag, increment, load_http_settings, log_http_error,
                        retry_after_seconds, wait_before_retry, write_data, write_rejected)
 
 
@@ -23,7 +24,7 @@ zs_hostname = str(zs_config['hostname'])
 zs_url_category = "CrowdStrike"
 # The URL the category is created with. It stays in the category and is never
 # part of the content that a run removes.
-SEED_URL = "mine.ppxxmr.com"
+SEED_URL = run_state.SEED_URL
 log_config = config['LOG']
 data_log = int(log_config['log_indicators'])
 # Timeouts and retry limits from the optional [HTTP] section of config.ini.
@@ -36,8 +37,8 @@ TRANSIENT_ERRORS = (requests.exceptions.ConnectionError, requests.exceptions.Tim
 # New sessions to try for one request before giving up. If ZIA still refuses a
 # fresh session, retrying won't help (role revoked, IP allowlist changed, ...).
 MAX_AUTH_RETRIES = 3
-# 409 means another change holds ZIA's edit lock; it clears on its own. It is
-# retried every 10 s, independent of the [HTTP] retry settings: with
+# 409 (a conflicting edit, per ZIA's API docs; not seen in probes) clears on its
+# own. It is retried every 10 s, independent of the [HTTP] retry settings: with
 # max_retries=0 a single 409 would otherwise stop a run halfway through a push.
 # (It used to be retried every 10 s with no limit.)
 CONFLICT_RETRY_SECONDS = 10
@@ -67,23 +68,54 @@ def _lookup_interval(section):
 
 
 LOOKUP_INTERVAL_SECONDS = _lookup_interval(zs_config)
+# [ZSCALER] skip_zscaler_flagged (default true): skip URLs that /urlLookup says
+# Zscaler already flags, since Zscaler's own threat categories cover them when
+# the tenant's policy blocks those categories. false pushes every indicator and
+# makes no lookups.
+SKIP_ZSCALER_FLAGGED = config_flag(zs_config, 'skip_zscaler_flagged', True, 'ZSCALER')
+# [ZSCALER] lookup_cache_days (default 7; 0 disables): see lookup_cache.py.
+LOOKUP_CACHE_DAYS = lookup_cache.ttl_days(zs_config)
 # URLs per PUT /urlCategories (unchanged from before). Every PUT echoes the whole
 # category back, so fewer, larger PUTs also mean less data. A 400 that names
 # its offenders costs one extra PUT; one that doesn't is found by halving, in
 # about 13 steps per offender at this size.
 PUT_CHUNK_SIZE = 5000
-# Per-run budget for PUTs that ZIA refuses without naming the URL (400 "URLs must
-# not contain HTML content", any unrecognized 400, or a 406 from the API
-# firewall). Past it, a failing chunk is set aside whole and counted as
-# "unisolated"; etl_loop then treats the run as degraded. 406s have a smaller
-# budget because each one resends script-like content to the firewall.
+# Budget, per push_indicators call, for PUTs that ZIA refuses without naming the
+# URL (400 "URLs must not contain HTML content", any unrecognized 400, or a 406
+# from the API firewall). Past it, a failing chunk is set aside whole and counted
+# as "unisolated", and the run is degraded. 406s have a smaller budget because
+# each one resends script-like content to the firewall; it still isolates two
+# offenders in a full chunk (about 14 refusals each).
 MAX_UNNAMED_REJECTIONS = 400
-MAX_WAF_REJECTIONS = 10
+MAX_WAF_REJECTIONS = 2 * (math.ceil(math.log2(PUT_CHUNK_SIZE)) + 1)
 # ZIA allows about one urlCategories write per second per admin.
 PUT_INTERVAL_SECONDS = 1
 INVALID_URLS_RE = re.compile(r"^Invalid urls \[(.*)\]$", re.DOTALL)
+# Writes in this process that ZIA may have applied: accepted ones, and ones whose
+# outcome is unknown (timeout, 5xx, a 2xx without a JSON body). A run that fails
+# can then tell whether it may have left changes pending (see intelbridge).
+writes_maybe_applied = 0
 QUOTA_FULL_RE = re.compile(r"url limit of (\d+)\. With the addition of (\d+) new urls, "
                            r"the url count would become (\d+)")
+
+
+def _note_write():
+    global writes_maybe_applied
+    writes_maybe_applied += 1
+
+
+def _send_write(method, url, headers, token, idempotent=True, **kwargs):
+    """_send for a request that changes the configuration, counting it if it may have applied.
+
+    Every attempt that ends in a connection error, a timeout or a 5xx may have been
+    applied, even when a retry is then refused; _send counts those. A 2xx counts
+    here. A request that is not idempotent (creating the category) is not retried
+    after such an attempt, so it can't be applied twice.
+    """
+    response, token = _send(method, url, headers, token, write=True, idempotent=idempotent, **kwargs)
+    if 200 <= response.status_code < 300:
+        _note_write()
+    return response, token
 
 
 def _path(url):
@@ -91,15 +123,15 @@ def _path(url):
     return urlsplit(url).path
 
 
-def _send(method, url, headers, token, **kwargs):
+def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
     """Send one ZIA API request, retrying the responses that a retry can fix.
 
     - Connection errors, timeouts, truncated bodies and 5xx: the [HTTP] backoff.
     - 409 (edit lock): every 10 s, up to MAX_CONFLICT_RETRIES times.
     - 429: wait for Retry-After, up to MAX_RATE_LIMIT_WAIT_SECONDS in total.
     - 401 and 412: sign in again, at most MAX_AUTH_RETRIES times. A legacy API
-      session ends after the tenant's API session timeout (5 minutes of
-      inactivity by default) and then answers 401 SESSION_NOT_VALID.
+      session ends after the tenant's API session timeout (300 s of inactivity
+      on the tested tenant) and then answers 401 SESSION_NOT_VALID.
     Redirects are not followed; a 3xx is returned like any other status.
 
     Args:
@@ -107,6 +139,10 @@ def _send(method, url, headers, token, **kwargs):
         url: Absolute request URL.
         headers: Request headers; the cookie is updated in place on re-auth.
         token: The current JSESSIONID.
+        write: True for a request that changes the configuration: attempts that
+            may have been applied are counted (see _send_write).
+        idempotent: False to raise instead of retrying after a connection error,
+            timeout or 5xx, which the request may have survived.
         **kwargs: Passed through to requests.request (for example data=).
 
     Returns:
@@ -127,6 +163,10 @@ def _send(method, url, headers, token, **kwargs):
             response = requests.request(method, url, headers=headers, allow_redirects=False,
                                         timeout=http_settings.timeout, **kwargs)
         except TRANSIENT_ERRORS as err:
+            if write:
+                _note_write()
+            if not idempotent:
+                raise
             failures += 1
             logging.info(f"[Zscaler API] {method} {_path(url)} connection error: {err}")
             wait_before_retry(failures, http_settings, err)
@@ -153,9 +193,14 @@ def _send(method, url, headers, token, **kwargs):
             time.sleep(CONFLICT_RETRY_SECONDS)
             continue
         if status >= 500:
+            if write:
+                _note_write()
+            error = requests.exceptions.HTTPError(f"{status} from {_path(url)}", response=response)
+            if not idempotent:
+                log_http_error(response)
+                raise error
             failures += 1
             logging.info(f"[Zscaler API] {method} {_path(url)} returned {status}; retrying.")
-            error = requests.exceptions.HTTPError(f"{status} from {_path(url)}", response=response)
             wait_before_retry(failures, http_settings, error)
             continue
         if status in (401, 412):
@@ -183,34 +228,95 @@ def refresh_token():
     """
     return zs_auth()
 
-def validate_category(token):
-    """Queries Zscaler API to confirm the configured URL category exists
+def _category_content(c):
+    """The parts of a category object that the sync uses."""
+    urls = c.get('urls') or []
+    return {'urls': _without_seed(urls), 'dbCategorizedUrls': c.get('dbCategorizedUrls') or [],
+            'has_seed': SEED_URL in urls}
+
+
+def validate_category(token, create=True):
+    """Finds the configured URL category, creating it if it doesn't exist.
+
+    The category's ID comes from GET /urlCategories/lite, then its URLs from
+    GET /urlCategories/{id}. The previous GET /urlCategories?customOnly=true
+    downloaded every custom category with all of its URLs: 800 KB and 4.3 s
+    measured for one 20,000-URL category.
+
     token - Zscaler API Auth token
-    returns: (category id and content, current Zscaler API Auth token)
+    create - False to return (None, token) instead of creating a missing category
+    returns: ({'id', 'content': {'urls', 'dbCategorizedUrls', 'has_seed', 'created'?}},
+              current token)
     """
     logging.info(f"Confirming URL category {zs_url_category} exists")
-    url = f"{zs_hostname}/api/v1/urlCategories?customOnly=true"
     headers = {'content-type': 'application/json',
                'cache-control': 'no-cache',
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
                'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", url, headers, token)
+    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/lite", headers, token)
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as err:
         logging.info(f"[Zscaler API] URL Category validation error: {err}")
         log_http_error(response)
         raise
-    url_categories = response.json()
-    if len(url_categories) == 0:
-        logging.info("No URL categories found")
-    else:
-        for c in url_categories:
-            if c['configuredName'] == zs_url_category:
-                logging.info(f"Validated URL category {zs_url_category}")
-                return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls'],
-                                                 'has_seed': SEED_URL in c['urls']}}, token
-    return create_catagory(token)
+    match = [c for c in response.json() or [] if c.get('configuredName') == zs_url_category]
+    if not match:
+        return create_catagory(token) if create else (None, token)
+    category_id = match[0]['id']
+    content, token = read_category(token, category_id)
+    logging.info(f"Validated URL category {zs_url_category}")
+    return {'id': category_id, 'content': content}, token
+
+
+def read_category(token, category_id):
+    """The category's current content ({'urls', 'dbCategorizedUrls', 'has_seed'}) and the current token."""
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
+               'cookie': "JSESSIONID=" + str(token)}
+    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/{category_id}", headers, token)
+    try:
+        response.raise_for_status()
+    except requests.exceptions.HTTPError as err:
+        logging.info(f"[Zscaler API] URL Category read error: {err}")
+        log_http_error(response)
+        raise
+    return _category_content(response.json()), token
+
+
+def get_status(token):
+    """The activation status /status reports ("ACTIVE", "PENDING", ...) and the current token.
+
+    Only one admin was tested: whether it also shows other admins' pending
+    changes is not known.
+    """
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'cookie': "JSESSIONID=" + str(token)}
+    response, token = _send("GET", f"{zs_hostname}/api/v1/status", headers, token)
+    response.raise_for_status()
+    return (response.json() or {}).get('status'), token
+
+
+def get_remaining_quota(token):
+    """How many more custom URLs the tenant can hold, and the current token.
+
+    None when ZIA answers but the quota can't be read (an error status or an
+    unreadable body). Connection errors and 5xx that outlast the retries raise,
+    like any other call.
+    """
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'cookie': "JSESSIONID=" + str(token)}
+    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/urlQuota", headers, token)
+    if not response.ok:
+        logging.warning(f"[Zscaler API] Could not read the URL quota (HTTP {response.status_code}).")
+        return None, token
+    try:
+        remaining = (response.json() or {}).get('remainingUrlsQuota')
+        return (int(remaining) if remaining is not None else None), token
+    except (ValueError, TypeError, AttributeError):
+        logging.warning("[Zscaler API] Unreadable URL quota response; continuing without a quota budget.")
+        return None, token
+
 
 def create_catagory(token):
     """Posts to Zscaler API to create a new URL category with the configured name
@@ -231,16 +337,24 @@ def create_catagory(token):
             "superCategory": "USER_DEFINED",
             "urls": [SEED_URL]
         }
-    response, token = _send("POST", url, headers, token, data=json.dumps(payload))
+    # The new category is a pending change: if the run stops before activating it,
+    # the next run must recognize it as this bridge's own (run_state). The record is
+    # dropped again when the create certainly didn't apply.
+    writes_before = writes_maybe_applied
+    run_state.mark_started(None)
     try:
+        response, token = _send_write("POST", url, headers, token, idempotent=False, data=json.dumps(payload))
         response.raise_for_status()
-    except requests.exceptions.HTTPError as err:
+    except Exception as err:
         logging.info(f"[Zscaler API] URL Category creation error: {err}")
-        log_http_error(response)
+        if isinstance(err, requests.exceptions.HTTPError) and err.response is not None:
+            log_http_error(err.response)
+        if writes_maybe_applied == writes_before:
+            run_state.mark_finished()  # refused or never sent: nothing was created
         raise
     c = response.json()
-    return {'id':c['id'], 'content':{'urls':_without_seed(c['urls']), 'dbCategorizedUrls':c['dbCategorizedUrls'],
-                                     'has_seed': SEED_URL in c['urls']}}, token
+    run_state.mark_started(c['id'], created=True)
+    return {'id': c['id'], 'content': {**_category_content(c), 'created': True}}, token
 
 def split_indicators(indicators):
     """Splits a large list of indicators into chunks of 100 for URL lookup
@@ -256,98 +370,99 @@ def _lookup_key(url):
     return url.lower().rstrip("/")
 
 
-def model_chunk(chunk, sent=()):
-    """Transforms a /urlLookup response into the URLs to push.
+def lookup_verdicts(items, sent):
+    """Whether each sent URL is flagged, from one /urlLookup response.
 
-    URLs that Zscaler already flags (a non-empty urlClassificationsWithSecurityAlert)
-    are skipped: Zscaler's own threat categories cover them. Everything else is
-    pushed, including:
-    - response items without the urlClassificationsWithSecurityAlert key (no alert;
-      the bare except used to drop them, logging only the exception type), and
-    - URLs that were sent but are missing from the response, so a short or malformed
-      response never makes indicators disappear. (/urlLookup collapses identical
-      URLs into one item; those come back once and are pushed once.)
-    An item without a url is logged and skipped.
+    A URL is flagged when Zscaler returns a non-empty
+    urlClassificationsWithSecurityAlert for it. Response items are matched to the
+    sent URLs by _lookup_key, because /urlLookup echoes URLs lower-cased and
+    without a trailing "/". A sent URL with no usable item is not flagged, so a
+    short or malformed response never makes an indicator disappear. (The old bare
+    except dropped items without the alert key, logging only the exception type.)
 
-    chunk - /urlLookup response (a list of dicts)
+    items - /urlLookup response (a list of dicts)
     sent - the URLs that were looked up
-    returns: (modeled chunk, number of URLs skipped)
+    returns: {sent URL: flagged}
     """
-    modeled_urls = []
-    alert = []
-    unparseable = []
-    if type(chunk) is not list:
-        logging.warning("[Zscaler API] /urlLookup returned a non-list body; pushing the chunk without a lookup.")
-        return {'urls': list(sent)}, 0
-    returned = set()
-    for item in chunk:
-        url = item.get('url') if isinstance(item, dict) else None
-        if not url:
-            unparseable.append(str(item)[:200])
-            continue
-        returned.add(_lookup_key(url))
-        if item.get('urlClassificationsWithSecurityAlert'):
-            alert.append(url)
-        else:
-            modeled_urls.append(url)
-    missing = [u for u in dict.fromkeys(sent) if _lookup_key(u) not in returned]
-    if missing:
-        logging.info(f"[Zscaler API] {len(missing)} URL(s) missing from the /urlLookup response; pushing them.")
-        modeled_urls += missing
-
-    logging.info(f"urlClassificationsWithSecurityAlert qty:{len(alert)} ")
-    if alert:
-        write_rejected("urlClassificationsWithSecurityAlert known by zscaler", alert)
-    if unparseable:
-        logging.warning(f"[Zscaler API] /urlLookup returned {len(unparseable)} item(s) without a url; skipped.")
-        write_rejected("urlLookup response item without a url", unparseable)
-    return {'urls': modeled_urls}, len(alert)
+    flagged_keys = set()
+    seen_keys = set()
+    if type(items) is list:
+        for item in items:
+            url = item.get('url') if isinstance(item, dict) else None
+            if not url:
+                continue
+            seen_keys.add(_lookup_key(url))
+            if item.get('urlClassificationsWithSecurityAlert'):
+                flagged_keys.add(_lookup_key(url))
+    else:
+        logging.warning("[Zscaler API] /urlLookup returned a non-list body; treating the chunk as not flagged.")
+    verdicts = {u: _lookup_key(u) in flagged_keys for u in sent}
+    missing = sum(1 for u in sent if _lookup_key(u) not in seen_keys)
+    if missing and type(items) is list:
+        logging.info(f"[Zscaler API] {missing} URL(s) missing from the /urlLookup response; treating them as not flagged.")
+    return verdicts
 
 
 def look_up_indicators(indicators, token):
-    """Queries the Zscaler API with indicators to categorize them
-    indicators: list of formatted indicators
+    """Drops the indicators that Zscaler already flags (see SKIP_ZSCALER_FLAGGED).
+
+    Verdicts younger than LOOKUP_CACHE_DAYS come from the lookup cache; the rest
+    are looked up in chunks of 100, paced by LOOKUP_INTERVAL_SECONDS. A chunk that
+    the lookup refuses (400) counts as not flagged: it is pushed anyway, and
+    put_chunks sets aside any URL that ZIA really refuses. (It used to be dropped,
+    losing up to 100 indicators.)
+
+    indicators: list of canonical URLs
     token - Zscaler Auth token
-    returns: (indicators ready for ingestion, amount rejected, current Zscaler Auth token)
+    returns: (indicators to push in the same order, number skipped as flagged, current token)
     """
-    logging.info(f"[Zscaler API] Beginning URL look up loop")
-    ingestable = {'urls':[]}
+    if not SKIP_ZSCALER_FLAGGED:
+        logging.info("[Zscaler API] skip_zscaler_flagged = false: pushing every indicator, no lookups.")
+        return {'urls': list(indicators)}, 0, token
+    cache = lookup_cache.load(LOOKUP_CACHE_DAYS)
+    to_check = [u for u in dict.fromkeys(indicators) if u not in cache]
+    logging.info(f"[Zscaler API] Beginning URL look up loop: {len(to_check)} to look up, "
+                 f"{len(indicators) - len(to_check)} from the lookup cache")
     url =  f"{zs_hostname}/api/v1/urlLookup"
     headers = {'content-type': "application/json",
                'cache-control': "no-cache",
                'cookie': "JSESSIONID=" + str(token)}
-    chunks = split_indicators(indicators)
-    amount_rejected = 0
+    chunks = split_indicators(to_check)
     print(f"{'='*20}Zscaler API URL Lookup{'='*20}")
     progress = [0, 0, len(chunks), "Looking up URLs in indicator chunk"]
-    for n, chunk in enumerate(chunks):
-        if n:
-            time.sleep(LOOKUP_INTERVAL_SECONDS)
-        response, token = _send("POST", url, headers, token, data=json.dumps(chunk))
-        if response.status_code == 400:
-            # The lookup only decides which URLs Zscaler already covers. If it fails,
-            # the chunk is pushed anyway; put_chunks sets aside any URL that ZIA
-            # really refuses. (It used to be dropped: up to 100 indicators lost.)
-            logging.info(f"[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Pushing the chunk without a lookup.")
-            ingestable['urls'] += chunk
+    now = int(time.time())
+    try:
+        for n, chunk in enumerate(chunks):
+            if n:
+                time.sleep(LOOKUP_INTERVAL_SECONDS)
+            response, token = _send("POST", url, headers, token, data=json.dumps(chunk))
+            if response.status_code == 400:
+                logging.info(f"[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Pushing the chunk without a lookup.")
+                progress = increment(progress, len(chunk))
+                continue  # not cached: looked up again next run
+            try:
+                response.raise_for_status()
+            except requests.exceptions.HTTPError as err:
+                logging.info(f"[Zscaler API] URL Lookup Error: {err}")
+                log_http_error(response)
+                raise
+            try:
+                items = response.json()
+            except ValueError:
+                items = None
+            for u, flagged in lookup_verdicts(items, chunk).items():
+                cache[u] = {'flagged': flagged, 'checked': now}
             progress = increment(progress, len(chunk))
-            continue
-        try:
-            response.raise_for_status()
-        except requests.exceptions.HTTPError as err:
-            logging.info(f"[Zscaler API] URL Lookup Error: {err}")
-            log_http_error(response)
-            raise
-        try:
-            classified_chunk = response.json()
-        except ValueError:
-            classified_chunk = None
-        modeled_chunk, rejected = model_chunk(classified_chunk, chunk)
-        amount_rejected = amount_rejected + rejected
-        ingestable['urls'] += modeled_chunk['urls']
-        progress = increment(progress, len(chunk))
+    finally:
+        # Keep what was learned even if the run stops part way.
+        lookup_cache.save(cache, LOOKUP_CACHE_DAYS)
     print(f"{'='*29}DONE{'='*29}")
-    return ingestable, amount_rejected, token
+    flagged = [u for u in indicators if cache.get(u, {}).get('flagged')]
+    logging.info(f"urlClassificationsWithSecurityAlert qty:{len(flagged)} ")
+    if flagged:
+        write_rejected("urlClassificationsWithSecurityAlert known by zscaler", flagged)
+    flagged = set(flagged)
+    return {'urls': [u for u in indicators if u not in flagged]}, len(flagged), token
 
 def push_indicators(token, category, indicators, deleted):
     """Pushes new indicators to the Zscaler API
@@ -415,6 +530,12 @@ def _quota_room(message):
     return max(0, limit - (would_be - adding))
 
 
+def empty_counts():
+    """The counts put_chunks returns, all zero."""
+    return {'pushed': 0, 'rejected': 0, 'unisolated': 0, 'quota_skipped': 0,
+            'rejected_urls': [], 'skipped_urls': []}
+
+
 def put_chunks(indicators, url, headers, progress, token):
     """Helper function for push_indicators that makes requests and tracks progress
 
@@ -424,32 +545,38 @@ def put_chunks(indicators, url, headers, progress, token):
       rest of the chunk is sent again.
     - 400 "URLs must not contain HTML content", any other 400, or a 406 from
       the API firewall names nothing. The chunk is split in half and each half
-      sent, down to single URLs. Past the per-run budget, a failing chunk is set
-      aside whole and counted as "unisolated".
+      sent, down to single URLs. Past this call's budget (MAX_UNNAMED_REJECTIONS,
+      MAX_WAF_REJECTIONS), a failing chunk is set aside whole and counted as
+      "unisolated".
     - 403 "Exceeded the overall url limit": the custom URL quota is full. The
       URLs that still fit are sent; the rest are skipped and counted.
     A PUT counts as accepted only with a 2xx and a JSON object body. Set-aside and
-    skipped URLs are written to the rejected log.
+    skipped URLs are written to the rejected log and returned, so the caller can
+    retry the skipped ones once removals have made room.
 
     indicators - {'urls': [...]}
     url - Zscaler API URL (with ?action=ADD_TO_LIST or ?action=REMOVE_FROM_LIST)
     headers - headers for HTTP request
     progress - progress object
     token - Zscaler API Auth token
-    returns: ({'pushed', 'rejected', 'unisolated', 'quota_skipped': counts}, current token)
+    returns: ({'pushed', 'rejected', 'unisolated', 'quota_skipped': counts,
+               'rejected_urls', 'skipped_urls': lists}, current token)
     """
     removing = "REMOVE_FROM_LIST" in url
     urls = indicators['urls']
     queue = collections.deque(urls[i:i + PUT_CHUNK_SIZE] for i in range(0, len(urls), PUT_CHUNK_SIZE))
-    counts = {'pushed': 0, 'rejected': 0, 'unisolated': 0, 'quota_skipped': 0}
+    counts = empty_counts()
     unnamed_rejections = 0
     waf_rejections = 0
 
     def set_aside(rejected, why, unisolated=False):
         counts['rejected'] += len(rejected)
+        counts['rejected_urls'] += rejected
         if unisolated:
             counts['unisolated'] += len(rejected)
         verb = "could not remove (still in the category)" if removing else "rejected by ZIA"
+        if unisolated:
+            verb += " as part of a chunk (the offending URL was not isolated)"
         logging.warning(f"[Zscaler API] Set aside {len(rejected)} URL(s), {verb}: {why}")
         write_rejected(f"{verb}: {why}", rejected)
 
@@ -460,7 +587,7 @@ def put_chunks(indicators, url, headers, progress, token):
                    "urls": chunk,
                    "configuredName": zs_url_category
         }
-        response, token = _send("PUT", url, headers, token, data=json.dumps(payload))
+        response, token = _send_write("PUT", url, headers, token, data=json.dumps(payload))
         time.sleep(PUT_INTERVAL_SECONDS)
         status = response.status_code
         if 200 <= status < 300:
@@ -488,6 +615,7 @@ def put_chunks(indicators, url, headers, progress, token):
                 rest = chunk + [u for c in queue for u in c]
                 queue.clear()
             counts['quota_skipped'] += len(rest)
+            counts['skipped_urls'] += rest
             logging.error(f"[Zscaler API] The custom URL quota is full ({message}). "
                           f"Skipping {len(rest)} URLs.")
             write_rejected("custom URL quota full", rest)
@@ -521,10 +649,11 @@ def put_chunks(indicators, url, headers, progress, token):
     return counts, token
 
 
-def save_changes(token):
+def save_changes(token, logout=True):
     """Posts to Zscaler API to activate changes made in current etl_loop
     token - Zscaler API Auth token of the session that made the changes
-    returns: HTTP results
+    logout - False to keep the session for more calls
+    returns: (activation response, current token)
     """
     logging.info(f"[Zscaler API] Activating changes")
     status_url = f"{zs_hostname}/api/v1/status"
@@ -551,10 +680,12 @@ def save_changes(token):
         raise
     activate = activate_response.json()
     logging.info(f"[Zscaler API] Changes activated: {json.dumps(activate)}")
-
-    try:
-        zs_logout(token)
-    except Exception as err:
-        logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
-
-    return activate
+    # Nothing of this run is pending any more: a record of it would later pass
+    # someone else's changes off as the bridge's own.
+    run_state.mark_finished()
+    if logout:
+        try:
+            zs_logout(token)
+        except Exception as err:
+            logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
+    return activate, token

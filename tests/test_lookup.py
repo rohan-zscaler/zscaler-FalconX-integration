@@ -62,22 +62,32 @@ def test_lookup_interval_must_be_a_finite_non_negative_number(raw, ok):
             zs._lookup_interval({"lookup_interval": raw})
 
 
-def test_flagged_urls_are_skipped_and_everything_else_pushed():
-    modeled, skipped = zs.model_chunk([
+def test_verdicts_flag_only_security_alerts_and_never_drop_a_sent_url():
+    verdicts = zs.lookup_verdicts([
         item("clean.example.com"),
         {"url": "no-alert-key.example.com", "urlClassifications": ["MISCELLANEOUS_OR_UNKNOWN"]},
         {"url": "no-keys.example.com"},
         item("flagged.example.com", alert=True),
         {"urlClassifications": ["OTHER"]},
-    ], ["clean.example.com", "no-alert-key.example.com", "no-keys.example.com", "flagged.example.com"])
-    assert modeled == {"urls": ["clean.example.com", "no-alert-key.example.com", "no-keys.example.com"]}
-    assert skipped == 1
+    ], ["clean.example.com", "no-alert-key.example.com", "no-keys.example.com", "flagged.example.com",
+        "missing.example.com"])
+    assert verdicts == {"clean.example.com": False, "no-alert-key.example.com": False, "no-keys.example.com": False,
+                        "flagged.example.com": True, "missing.example.com": False}
 
 
-def test_urls_missing_from_the_response_are_pushed():
-    sent = ["a.example.com", "b.example.com", "B.example.com", "c.example.com"]
-    modeled, _ = zs.model_chunk([item("a.example.com"), item("b.example.com")], sent)
-    assert modeled == {"urls": ["a.example.com", "b.example.com", "c.example.com"]}
+def test_verdicts_match_urls_the_way_lookup_echoes_them():
+    # Live /urlLookup returns technoseal.co for technoseal.co/ and lower-cases.
+    verdicts = zs.lookup_verdicts([item("technoseal.co"), item("flagged.example.com/x", alert=True)],
+                                  ["technoseal.co/", "Flagged.example.com/x/"])
+    assert verdicts == {"technoseal.co/": False, "Flagged.example.com/x/": True}
+
+
+@responses.activate
+def test_flagged_urls_are_skipped_and_the_rest_pushed_in_order():
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com"), item("b.example.com", alert=True),
+                                                item("c.example.com")])
+    ingestable, skipped, _ = zs.look_up_indicators(["a.example.com", "b.example.com", "c.example.com"], "live")
+    assert ingestable == {"urls": ["a.example.com", "c.example.com"]} and skipped == 1
 
 
 @responses.activate
@@ -94,10 +104,93 @@ def test_a_lookup_400_pushes_the_chunk_instead_of_dropping_it():
     assert ingestable == {"urls": ["a.example.com", "b.example.com"]}
 
 
-def test_urls_are_matched_the_way_lookup_echoes_them():
-    # Live /urlLookup returns technoseal.co for technoseal.co/ (trailing slash dropped).
-    sent = ["technoseal.co/", "Flagged.example.com/", "kept.example.com/a"]
-    modeled, skipped = zs.model_chunk([item("technoseal.co"), item("flagged.example.com", alert=True),
-                                       item("kept.example.com/a")], sent)
-    assert modeled == {"urls": ["technoseal.co", "kept.example.com/a"]}
-    assert skipped == 1  # the flagged URL is not pushed back as "missing"
+@responses.activate
+def test_verdicts_are_cached_and_not_looked_up_again(workdir):
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com"), item("b.example.com", alert=True)])
+    zs.look_up_indicators(["a.example.com", "b.example.com"], "live")
+    assert len(responses.calls) == 1
+    ingestable, skipped, _ = zs.look_up_indicators(["a.example.com", "b.example.com"], "live")
+    assert len(responses.calls) == 1  # both from the cache
+    assert ingestable == {"urls": ["a.example.com"]} and skipped == 1
+    cache_file = workdir / "state" / "lookup_cache.json"
+    assert oct(cache_file.stat().st_mode & 0o777) == "0o600"
+
+
+@responses.activate
+def test_only_uncached_urls_are_looked_up():
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com")])
+    zs.look_up_indicators(["a.example.com"], "live")
+    responses.add(responses.POST, LOOKUP, json=[item("b.example.com")])
+    zs.look_up_indicators(["a.example.com", "b.example.com"], "live")
+    import json
+    assert json.loads(responses.calls[-1].request.body) == ["b.example.com"]
+
+
+@responses.activate
+def test_a_refused_lookup_is_not_cached():
+    responses.add(responses.POST, LOOKUP, status=400, json={})
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com")])
+    zs.look_up_indicators(["a.example.com"], "live")
+    zs.look_up_indicators(["a.example.com"], "live")
+    assert len(responses.calls) == 2
+
+
+def test_expired_and_malformed_cache_entries_are_ignored(workdir):
+    import json
+    from zscaler import lookup_cache
+    (workdir / "state").mkdir()
+    (workdir / "state" / "lookup_cache.json").write_text(json.dumps({
+        "fresh.example.com": {"flagged": True, "checked": 1_000_000},
+        "old.example.com": {"flagged": True, "checked": 1_000_000 - 8 * 86400},
+        "bad.example.com": {"flagged": "yes", "checked": 1_000_000},
+    }))
+    assert lookup_cache.load(7, now=1_000_000 + 60) == {"fresh.example.com": {"flagged": True, "checked": 1_000_000}}
+
+
+def test_an_unreadable_cache_is_treated_as_empty(workdir, caplog):
+    from zscaler import lookup_cache
+    (workdir / "state").mkdir()
+    (workdir / "state" / "lookup_cache.json").write_text("{not json")
+    assert lookup_cache.load(7) == {}
+    assert "Ignoring unreadable lookup cache" in caplog.text
+
+
+@responses.activate
+def test_cache_disabled_with_zero_days(monkeypatch, workdir):
+    monkeypatch.setattr(zs, "LOOKUP_CACHE_DAYS", 0)
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com")])
+    zs.look_up_indicators(["a.example.com"], "live")
+    zs.look_up_indicators(["a.example.com"], "live")
+    assert len(responses.calls) == 2
+    assert not (workdir / "state" / "lookup_cache.json").exists()
+
+
+@responses.activate
+def test_skip_zscaler_flagged_false_makes_no_lookups(monkeypatch):
+    monkeypatch.setattr(zs, "SKIP_ZSCALER_FLAGGED", False)
+    ingestable, skipped, _ = zs.look_up_indicators(["a.example.com", "b.example.com"], "live")
+    assert ingestable == {"urls": ["a.example.com", "b.example.com"]} and skipped == 0
+    assert len(responses.calls) == 0
+
+
+@pytest.mark.parametrize("raw, ok", [("", True), ("0", True), ("30", True), ("-1", False), ("week", False)])
+def test_lookup_cache_days_must_be_a_whole_number(raw, ok):
+    from zscaler import lookup_cache
+    if ok:
+        lookup_cache.ttl_days({"lookup_cache_days": raw})
+    else:
+        with pytest.raises(ValueError, match="lookup_cache_days"):
+            lookup_cache.ttl_days({"lookup_cache_days": raw})
+
+
+@responses.activate
+def test_a_disabled_cache_is_not_read_even_if_a_file_exists(monkeypatch, workdir):
+    import json
+    (workdir / "state").mkdir()
+    import time
+    (workdir / "state" / "lookup_cache.json").write_text(json.dumps(
+        {"a.example.com": {"flagged": True, "checked": int(time.time()) + 60}}))   # valid if read
+    monkeypatch.setattr(zs, "LOOKUP_CACHE_DAYS", 0)
+    responses.add(responses.POST, LOOKUP, json=[item("a.example.com")])
+    ingestable, skipped, _ = zs.look_up_indicators(["a.example.com"], "live")
+    assert len(responses.calls) == 1 and ingestable == {"urls": ["a.example.com"]}
