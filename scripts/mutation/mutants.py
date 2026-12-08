@@ -4,7 +4,8 @@ Each entry is (id and description, file, exact text, replacement). The text must
 occur exactly once in the file, or mutate.py reports the mutant as NOT-APPLIED:
 when the code changes, update the entry or drop it.
 
-Last full run (main at 31538a3, 2026-12-08): 163 of 164 killed. The survivor,
+Last full run (main at 31538a3, 2026-12-08): 163 of 164 killed. I14, T09, T10 and W07
+were re-anchored for PR 3, where the same text appears twice or moved. The survivor,
 P07, is equivalent: with the quota full, newest_that_fit() recomputes the budget,
 so dropping the stale count from `budget` changes nothing observable.
 """
@@ -352,8 +353,8 @@ MUTANTS = [('P01 ignore incomplete pull', 'intelbridge/zscaler/sync.py', '    if
   '            complete = not resources and not total'),
  ('I14 null meta crashes',
   'intelbridge/indicators/indicators.py',
-  '        total = ((body.get("meta") or {}).get("pagination") or {}).get("total")',
-  '        total = body.get("meta", {}).get("pagination", {}).get("total")'),
+  '        total = ((body.get("meta") or {}).get("pagination") or {}).get("total")\n        if not isinstance(total, int)',
+  '        total = body.get("meta", {}).get("pagination", {}).get("total")\n        if not isinstance(total, int)'),
  ('I15 non-integer total trusted',
   'intelbridge/indicators/indicators.py',
   '        if not isinstance(total, int) or isinstance(total, bool):\n            total = None',
@@ -396,12 +397,12 @@ MUTANTS = [('P01 ignore incomplete pull', 'intelbridge/zscaler/sync.py', '    if
   '            if False:\n                # A record'),
  ('T09 create while pending with marker',
   'intelbridge/intelbridge.py',
-  'validate_category(zs_token, create=not pending or activate_pending_changes)',
-  'validate_category(zs_token, create=not pending or activate_pending_changes or marker is not None)'),
+  'create = not pending or activate_pending_changes\n',
+  'create = not pending or activate_pending_changes or marker is not None\n'),
  ('T10 no status re-read for a recent run',
   'intelbridge/intelbridge.py',
-  '        if status == "ACTIVE" and run_state.started_within(RECENT_RUN_SECONDS):',
-  '        if False:'),
+  '        if status == "ACTIVE" and run_state.started_within(RECENT_RUN_SECONDS):\n            # A run',
+  '        if False:\n            # A run'),
  ('T12 fit ranks new after kept',
   'intelbridge/zscaler/sync.py',
   '    held = set([u for u in candidates if u in keep or u in add][:max(0, slots)])',
@@ -587,8 +588,8 @@ MUTANTS = [('P01 ignore incomplete pull', 'intelbridge/zscaler/sync.py', '    if
   '            if False:\n                run_state.mark_finished()  # nothing was changed'),
  ('W07 create allowed while pending',
   'intelbridge/intelbridge.py',
-  'validate_category(zs_token, create=not pending or activate_pending_changes)',
-  'validate_category(zs_token, create=True)'),
+  'create = not pending or activate_pending_changes\n',
+  'create = True\n'),
  ('W08 ratio guard <=',
   'intelbridge/zscaler/sync.py',
   '    elif size < MIN_REPLACEMENT_RATIO * compare_with:',
