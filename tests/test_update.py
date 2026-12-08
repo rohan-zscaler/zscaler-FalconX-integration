@@ -44,9 +44,10 @@ class Tenant:
     activates whatever is pending (recorded as LOGOUT-ACTIVATED).
 
     `hold` > 0 makes every activation answer INPROGRESS and stay in progress for that
-    many /status reads (math.inf: for good), /status showing PENDING meanwhile. Seen
-    live while another identity had pending changes; whether the caller's changes are
-    live then is unknown, so the fake makes them live only when the hold ends.
+    many /status reads (math.inf: for good), /status showing PENDING meanwhile: ZIA's
+    "Activation queued", behind another identity's unactivated changes. As in ZIA, the
+    fake makes the changes live only when the hold ends (but its logout still makes
+    them live, which ZIA didn't do for a queued activation; no test relies on it).
     """
 
     def __init__(self, rsps, fake, flagged=(), before_put=None, pending=False, hold=0):

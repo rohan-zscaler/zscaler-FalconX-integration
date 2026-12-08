@@ -1,10 +1,10 @@
 """An activation that ZIA doesn't answer with ACTIVE.
 
-Seen live on the test tenant: while another identity (an admin, an API client) had
-pending changes it hadn't activated, POST /status/activate answered INPROGRESS at
-once and /status stayed PENDING for as long as it was watched. Whether the caller's
-own changes are live then isn't known, so the bridge must not count an activation
-as done until ZIA shows ACTIVE:
+INPROGRESS is ZIA's "Activation queued" (activation-scope probe, 2026-12-08): while
+another identity (an admin, an API client) has saved changes it hasn't activated,
+the caller's changes are held, not live, until every admin with saved changes
+activates or their sessions end, and /status stays PENDING. So the bridge must not
+count an activation as done until ZIA shows ACTIVE:
 - the run record stays, and nothing logs "Changes activated";
 - an activation at the start of a run that doesn't get there stops the run before
   its first write.
@@ -57,12 +57,12 @@ def test_an_activation_that_never_shows_active_keeps_the_record(caplog, no_sleep
         seen = activation(rsps, answer, ["PENDING"])
         reply, token, status = zs.save_changes("t")
     assert (reply, token, status) == (answer, "t", "PENDING")
-    assert run_state.unfinished("CUSTOM_01") is not None, "the changes may not be live: keep the record"
+    assert run_state.unfinished("CUSTOM_01") is not None, "the changes aren't live: keep the record"
     assert "Changes activated" not in caplog.text
     warning = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warning) == 1 and "/status still shows PENDING" in warning[0].message
-    assert "pending changes can hold an activation" in warning[0].message
-    assert "may not be live yet" in warning[0].message
+    assert "ZIA queues an activation behind other admins' pending changes" in warning[0].message
+    assert "so the bridge's changes aren't live yet" in warning[0].message
     if answer:
         assert "answered the activation with INPROGRESS" in warning[0].message
     # A bounded wait: /status is read every ACTIVATION_POLL_SECONDS, for ACTIVATION_WAIT_SECONDS.
@@ -128,7 +128,7 @@ def test_a_run_whose_activation_never_shows_active_keeps_its_record(monkeypatch,
     feed = current[:90] + urls(20, "new")
     tenant, code = run(monkeypatch, current, feed, fake=fake, hold=math.inf)
     assert tenant.actions()[:3] == ["ADD", "REMOVE", "ACTIVATE"]
-    assert run_state.unfinished("CUSTOM_01") is not None, "the sync's changes may not be live"
+    assert run_state.unfinished("CUSTOM_01") is not None, "the sync's changes aren't live"
     assert "Changes activated" not in caplog.text
     assert "answered the activation with INPROGRESS, and /status still shows PENDING" in caplog.text
     # The next run recognizes them as its own and tries again: still held, so it stops
@@ -142,9 +142,9 @@ def test_a_run_whose_activation_never_shows_active_keeps_its_record(monkeypatch,
 def test_a_run_whose_activation_never_shows_active_is_degraded(monkeypatch, caplog):
     current = urls(100, "old")
     tenant, code = run(monkeypatch, current, current[:90] + urls(20, "new"), hold=math.inf)
-    assert "ACTIVATE" in tenant.actions() and code == 1, "cron must hear that the changes may not be live"
-    assert ("Degraded run: ZIA didn't show the activation as ACTIVE (/status: PENDING): another admin's "
-            "pending changes can hold it, so these changes may not be live yet") in caplog.text
+    assert "ACTIVATE" in tenant.actions() and code == 1, "cron must hear that the changes aren't live"
+    assert ("Degraded run: ZIA queued the activation behind other admins' pending changes (/status: PENDING), "
+            "so these changes aren't live until those admins activate or their sessions end") in caplog.text
 
 
 def test_a_run_that_fails_after_a_write_keeps_its_record_if_that_activation_is_held(monkeypatch, caplog):
@@ -201,6 +201,7 @@ def test_an_activation_at_the_start_that_does_not_reach_active_stops_before_any_
     assert ("DELETE", "/api/v1/authenticatedSession") not in tenant.requests, "a logout would activate"
     assert "The pending changes could not be activated: /status still shows PENDING" in caplog.text
     assert "Nothing was written this run." in caplog.text
+    assert "ZIA queues an activation behind other admins' or API clients' pending changes" in caplog.text
     assert "Changes activated" not in caplog.text or why.startswith("answered ACTIVE")
     if whose == "leftovers" and why == "answered INPROGRESS":
         assert run_state.unfinished("CUSTOM_01") is not None, "still the bridge's own, for the next run"

@@ -289,8 +289,9 @@ class IntelBridge():
             # is dropped only if ZIA shows ACTIVE
             _, token, status = save_changes(token)
             if status != "ACTIVE":
-                degraded.append(f"ZIA didn't show the activation as ACTIVE (/status: {status or 'unreadable'}): "
-                                f"another admin's pending changes can hold it, so these changes may not be live yet")
+                degraded.append(f"ZIA queued the activation behind other admins' pending changes (/status: "
+                                f"{status or 'unreadable'}), so these changes aren't live until those admins "
+                                f"activate or their sessions end")
         else:
             logging.info("[Zscaler API] Nothing changed; nothing to activate.")
             # ZIA accepted none of this run's writes, so its record goes now: it
@@ -400,8 +401,8 @@ class IntelBridge():
             # created, an earlier run's unfinished changes, or (with
             # activate_pending_changes) someone else's. The rest of the run is then
             # an ordinary one: anything that becomes pending from here on stops it
-            # before its first write. If ZIA doesn't show ACTIVE (other admins'
-            # pending changes can hold an activation), the run stops here.
+            # before its first write. If ZIA doesn't show ACTIVE (it queues an
+            # activation behind other admins' pending changes), the run stops here.
             if self.dry_run:
                 activate_first = ("create the category and activate it" if content.get('created') else
                                   "activate a previous run's unfinished changes" if ours else
@@ -847,12 +848,11 @@ class IntelBridge():
         """
         logging.error(
             f"The pending changes could not be activated: /status still shows {status or 'nothing readable'}. "
-            "Most likely another ZIA admin or API client has pending changes it hasn't activated, which can "
-            "hold an activation. "
+            "ZIA queues an activation behind other admins' or API clients' pending changes; they go live when "
+            "those admins activate or their sessions end. "
             + ("This run created the category and wrote nothing else. " if created else
                "Nothing was written this run. ") +
-            "The next run tries again; it can go on once those changes are activated or discarded in the ZIA "
-            "Admin Portal.")
+            "The next run tries again.")
         return self._stopped()
 
     def _stopped(self):

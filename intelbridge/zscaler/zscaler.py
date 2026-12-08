@@ -864,12 +864,15 @@ def put_chunks(indicators, url, headers, progress, token):
 
 
 # An activation that ZIA answers with anything but ACTIVE is followed on /status,
-# every ACTIVATION_POLL_SECONDS for up to ACTIVATION_WAIT_SECONDS. Seen live:
-# while another identity (an admin, an API client) had pending changes it hadn't
-# activated, POST /status/activate answered INPROGRESS at once and /status stayed
-# PENDING for the 30-66 s watched; otherwise it answered ACTIVE after 2-4 s.
-# Whether the caller's changes are live after INPROGRESS is not known. The first
-# read waits too: /status can still show ACTIVE a few seconds after a write.
+# every ACTIVATION_POLL_SECONDS for up to ACTIVATION_WAIT_SECONDS. INPROGRESS is
+# ZIA's "Activation queued" (activation-scope probe, 2026-12-08; Zscaler's "Saving
+# and Activating Changes"): while another admin or API client has saved changes it
+# hasn't activated, the caller's changes are held, not live, until every admin
+# with saved changes activates. That is done by hand, or automatically when that
+# admin logs out or goes idle: about 330 s after a legacy API session's last
+# request in the probe; Zscaler documents 30 minutes for portal admins. The answer
+# came in 0.2 s; an activation that isn't queued answered ACTIVE after 2-4 s. The
+# first read waits too: /status can still show ACTIVE a few seconds after a write.
 ACTIVATION_WAIT_SECONDS = 30
 ACTIVATION_POLL_SECONDS = 5
 
@@ -929,12 +932,13 @@ def save_changes(token, logout=True):
         run_state.mark_finished()
     else:
         logging.warning(f"[Zscaler API] ZIA answered the activation with {answer or json.dumps(activate)}, and "
-                        f"/status still shows {status or 'nothing readable'} after {waited} s. Other admins' or "
-                        f"API clients' pending changes can hold an activation, so the bridge's changes may not "
-                        f"be live yet. Any run record (state/run_state.json) is kept.")
-    # Open question: whether to log out after an activation that didn't reach ACTIVE
-    # (a logout activates this admin's pending changes) waits for a probe of what
-    # INPROGRESS means. Until then it logs out either way, as before.
+                        f"/status still shows {status or 'nothing readable'} after {waited} s: ZIA queues an "
+                        f"activation behind other admins' pending changes, so the bridge's changes aren't live "
+                        f"yet. They go live when those admins activate or their sessions end. Any run record "
+                        f"(state/run_state.json) is kept.")
+    # A logout after a queued activation is harmless (activation-scope probe,
+    # 2026-12-08): the queued activation survived it, and it pushed nothing live.
+    # So it logs out whatever the activation answered.
     if logout:
         try:
             zs_logout(token)
