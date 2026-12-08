@@ -63,6 +63,7 @@ def no_network(monkeypatch):
     def refuse(*args, **kwargs):
         raise RuntimeError("tests must not open network connections")
     monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)  # no DNS lookups either
 
 
 @pytest.fixture(autouse=True)

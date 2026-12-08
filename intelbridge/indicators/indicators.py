@@ -5,6 +5,8 @@ Includes methods for pulling and formatting Falcon Indicators
 import configparser
 import html.entities
 import ipaddress
+
+import idna
 import requests
 import logging
 import re
@@ -23,14 +25,40 @@ cs_indicator_type = str(cs_config['type']) if 'type' in cs_config else 'url'
 limit = int(cs_config['limit']) if int(cs_config['limit']) <= 275000 else 275000
 dir = os.path.dirname(os.path.realpath(__file__))
 
-# RFC 1918 private IPv4 networks. The previous string-prefix check ("10.",
-# "172.", "192.") also matched addresses outside these ranges (172.5.x.x,
-# 192.1.x.x) and hostnames such as 10.example.com.
-PRIVATE_IPV4_NETWORKS = (
-    ipaddress.ip_network('10.0.0.0/8'),
-    ipaddress.ip_network('172.16.0.0/12'),
-    ipaddress.ip_network('192.168.0.0/16'),
-)
+# Indicators are pushed in one canonical form, so that the same threat is never
+# stored twice and the diff against the category is exact:
+# - an IP-literal indicator becomes the bare IP, meant to block that server on
+#   every port and path (ip/path variants of a C2 server were separate entries);
+# - a domain indicator becomes host/path?query, without scheme, credentials, port
+#   or fragment. The query is kept: without it, one indicator on a shared service
+#   (forms.office.com/...?id=X) would block the whole service;
+# - everything lower case, as ZIA's URL format guidelines require.
+# How ZIA matches these against traffic (case in paths, queries, a bare IP across
+# ports) can't be checked through its API and has not been verified.
+# IPs that are not publicly routable (RFC 1918, loopback, link-local, carrier-grade
+# NAT, documentation and reserved ranges, multicast) are dropped.
+SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+# Browsers ignore any number of "/" and "\" after these schemes (http:host,
+# http:///host and http:\\host all request host).
+SPECIAL_SCHEME_RE = re.compile(r"^(?:https?|wss?|ftp):[/\\]*", re.IGNORECASE)
+# A scheme without "//" (mailto:, sip:, data:) names no web host: in
+# mailto:x@gmail.com the "host" would be gmail.com. host:port is not a scheme.
+OTHER_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:(?![0-9]*(?:[/?#\\]|$))", re.IGNORECASE)
+# Removed anywhere in the URL, as browsers do (WHATWG URL standard).
+TAB_OR_NEWLINE_RE = re.compile(r"[\t\n\r]")
+C0_AND_SPACE = "".join(map(chr, range(0x21)))
+# ASCII hostnames are checked as loosely as before (labels of letters, digits and
+# hyphens, at least one dot, not ending in "-"). Non-ASCII ones are converted
+# with IDNA first and then checked the same way.
+ASCII_HOST_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9-]+(\.[a-z0-9-]+)+")
+# A host whose last label is a number is an IPv4 address to a browser (WHATWG):
+# 0x7f.1, 010.1.1.10 and 1.2.3.04 all are. Only plain dotted quads are pushed.
+NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
+# Characters left as they are in a path or query; anything else (non-ASCII,
+# spaces, "<", and some that browsers leave alone, such as "[" and "|") is
+# percent-encoded. "'" is encoded in a query, as browsers do.
+PATH_SAFE = "/%:@!$&'()*+,;=-._~"
+QUERY_SAFE = PATH_SAFE.replace("'", "") + "?"
 # The rules below match what ZIA's urlCategories API was observed to refuse in
 # live probes (December 2026). A URL that ZIA refuses fails the whole PUT it
 # travels in, and some refusals don't say which URL caused them.
@@ -107,21 +135,11 @@ def has_char_ref(url):
     return any(_decode_char_ref(m) != m.group(0) for m in CHAR_REF_RE.finditer(url))
 
 
-def _is_rfc_1918(url):
-    """True if the URL's host is a private (RFC 1918) IPv4 address."""
-    host = re.split(r"[/?#]", url, maxsplit=1)[0]
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False  # a hostname, never RFC 1918
-    return any(ip in net for net in PRIVATE_IPV4_NETWORKS)
-
-
 def zia_rejection(url):
     """The reason ZIA would refuse this URL in a custom category, or None.
 
     Args:
-        url: A URL with the Falcon type prefix and the scheme removed.
+        url: A canonical URL (see canonical_url).
 
     Returns:
         A short reason, or None if ZIA is expected to accept the URL. Patterns not
@@ -131,75 +149,147 @@ def zia_rejection(url):
         return f"longer than {ZIA_MAX_URL_LENGTH} characters"
     if '<' in url or '>' in url or has_char_ref(url):
         return "HTML content"
-    if WAF_TRIGGER_RE.search(url):
+    if WAF_TRIGGER_RE.search(url) or WAF_TRIGGER_RE.search(urllib.parse.unquote(url)):
+        # also when percent-encoded (%3c%73cript, javascript%3a): a firewall that
+        # refused %3Cscript may well decode before matching
         return "refused by the ZIA API firewall (script-like content)"
     if '\\' in url:
         return "backslash"
     return None
 
 
-def filter(prepared, rejected, i):
-    """Helper function for prepare_indicators,
-    filters out or transforms malformed indicators that cant be indgested to Zscaler API
-    prepared - list to append prepared indicators to
-    rejected - dict of rejection reason -> list of rejected indicators
-    i - indicator index
-    returns: (prepared, rejected)
-    """
-    # prefix_regex - regex for removing URL type prefixes
-    # http_regex - regex for removing protocol prefix from URL
-    # final_regex - regex that confirms Zscaler API can handle the URL string
-    # a_file - boolean that says weather or not this URL is a file
-    file_regex = r"^url_file:"
-    prefix_regex = r'^.*?_'
-    http_regex = r"(?<=//).*"
-    final_regex = r"(?!.*[-_.]$)^(https?:\/\/)*[a-z0-9-]+(\.[a-z0-9-]+)+([\/\?].+|[\/])?$"
-    a_file = bool(re.search(file_regex, i))
-    if not a_file:
-        # removes prefix by trimming the first '_' and preceding chars
-        i = re.sub(prefix_regex, '', i)
-        # &amp; and similar are decoded first: ZIA refuses them, and the decoded
-        # URL is the one the indicator means.
-        i = decode_char_refs(i)
-        has_http_prefix = re.search(http_regex, i)
-        if has_http_prefix: i = has_http_prefix.group() 
-        # remove the port suffix
-        i = i.split(":", 1)[0]
-        # Reject non-ASCII instead of stripping it: stripping turned exämple.com
-        # into exmple.com, a different host than the malicious one.
-        if not i.isascii():
-            rejected.setdefault("non-ASCII characters", []).append(i)
-            return prepared, rejected
-        # confirm Indicator matches zscaler's required format
-        if not re.search(final_regex, i, re.IGNORECASE):
-            rejected.setdefault("regex filter rejected", []).append(i)
-            return prepared, rejected
-        if _is_rfc_1918(i):
-            rejected.setdefault("private (RFC 1918) address", []).append(i)
-            return prepared, rejected
-        reason = zia_rejection(i)
-        if reason:
-            rejected.setdefault(f"rejected before push: {reason}", []).append(i)
-            return prepared, rejected
-        prepared.append(i)
+def _ip_rejection(ip):
+    """Why an IP literal should not be pushed, or None."""
+    if ip.version != 4:
+        return "IPv6 address (ZIA custom URLs take IPv4 only)"
+    if not ip.is_global or ip.is_multicast:
+        return "not a public IP address (private, loopback, reserved or multicast)"
+    return None
 
-    return prepared, rejected
+
+def _dot_segment(segment):
+    """"." or ".." if the path segment is one, including percent-encoded (%2e), else None."""
+    s = segment.lower().replace("%2e", ".")
+    return s if s in (".", "..") else None
+
+
+def _remove_dot_segments(path):
+    """Resolve "." and ".." segments the way a browser does (RFC 3986, section 5.2.4)."""
+    if "." not in path and "%2e" not in path.lower():
+        return path
+    out = []
+    segments = path.split("/")[1:]
+    for segment in segments:
+        dot = _dot_segment(segment)
+        if dot == "..":
+            if out:
+                out.pop()
+        elif dot is None:
+            out.append(segment)
+    trailing = bool(segments) and _dot_segment(segments[-1]) is not None
+    return "/" + "/".join(out) + ("/" if trailing and out else "")
+
+
+def canonical_url(indicator):
+    """Turn one Falcon indicator ID into the entry pushed to ZIA.
+
+    Args:
+        indicator: A Falcon indicator ID such as "url_http://evil.example.com:8080/a?b=1".
+
+    Returns:
+        (canonical entry, None), or (None, reason) when the indicator is not pushed.
+    """
+    try:
+        return _canonical_url(indicator)
+    except (UnicodeError, ValueError) as err:
+        # e.g. a lone surrogate from &#xD800; that cannot be encoded
+        return None, f"unparseable ({type(err).__name__})"
+
+
+def _canonical_url(indicator):
+    if re.match(r"^url_file:", indicator):
+        return None, "file indicator"
+    value = indicator.split("_", 1)[1] if "_" in indicator else indicator
+    # &amp; and similar are decoded first: ZIA refuses them, and the decoded URL is
+    # the one the indicator means (issue #44).
+    value = decode_char_refs(value)
+    value = TAB_OR_NEWLINE_RE.sub("", value).strip().strip(C0_AND_SPACE)
+    if SPECIAL_SCHEME_RE.match(value):
+        value = SPECIAL_SCHEME_RE.sub("", value, count=1)
+    elif SCHEME_RE.match(value):
+        value = SCHEME_RE.sub("", value, count=1)
+    elif OTHER_SCHEME_RE.match(value):
+        return None, "not a web URL"
+    # Browsers treat "\\" as "/" before the query in http(s) URLs (WHATWG URL
+    # standard), so "evil.ru\\@www.microsoft.com/" requests evil.ru, not
+    # www.microsoft.com. In the query it is just a character (encoded as %5c).
+    cut = re.search(r"[?#]", value)
+    head, tail = (value[:cut.start()], value[cut.start():]) if cut else (value, "")
+    value = head.replace("\\", "/") + tail
+    match = re.match(r"^([^/?#]*)([^?#]*)(?:\?([^#]*))?", value)
+    authority, path, query = match.group(1), match.group(2), match.group(3) or ""
+    host = authority.rsplit("@", 1)[-1]  # drop user:password@
+    if host.startswith("["):
+        return None, "IPv6 address (ZIA custom URLs take IPv4 only)"
+    host = host.split(":", 1)[0].rstrip(".")
+    if not host.isascii():
+        # Fullwidth digits and dots, soft hyphens and the like become ASCII here, so
+        # every check below sees the host a browser would connect to.
+        try:
+            host = idna.encode(host, uts46=True).decode("ascii").rstrip(".")
+        except idna.IDNAError:
+            return None, "invalid hostname"
+    host = host.lower()
+    if not host:
+        return None, "no host"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        reason = _ip_rejection(ip)
+        return (None, reason) if reason else (str(ip), None)
+    if NUMERIC_LABEL_RE.fullmatch(host.rsplit(".", 1)[-1]):
+        # 010.1.1.10, 1.2.3.04, 0xa.1.2.3: browsers read these as other IP forms
+        return None, "ambiguous numeric host"
+    if not ASCII_HOST_RE.fullmatch(host) or host.endswith("-"):
+        return None, "invalid hostname"
+    path = urllib.parse.quote(_remove_dot_segments(path), safe=PATH_SAFE)
+    if query and not path:
+        path = "/"  # host?q is requested as host/?q
+    entry = host + path
+    if query:
+        entry += "?" + urllib.parse.quote(query, safe=QUERY_SAFE)
+    elif entry.endswith("/") and "/" not in entry[:-1]:
+        entry = entry[:-1]  # "host/" and "host" block the same thing
+    entry = entry.lower()
+    reason = zia_rejection(entry)
+    if reason:
+        return None, reason
+    return entry, None
+
 
 def prepare_indicators(indicators):
     """Returns indicators ready for ingestion to Zscaler API
-    indicators - list of unformatted indicators
-    returns: (formatted URLs ready for Zscaler API ingestion, number rejected)
+    indicators - list of Falcon indicator IDs, newest first
+    returns: (unique canonical URLs in the same order, number rejected)
     """
-    prepared = []
+    prepared = {}
     rejected = {}
     logging.info("Preparing Indicators for Zscaler API")
     for i in indicators:
-        prepared, rejected = filter(prepared, rejected, i)
-    logging.info(f"Successfully prepared {len(prepared)} Indicators for Zscaler API")
-    for reason, urls in rejected.items():
-        logging.info(f"Rejected {len(urls)} indicators: {reason}")
-        write_rejected(reason, urls)
-    return prepared, sum(len(urls) for urls in rejected.values())
+        entry, reason = canonical_url(i)
+        if entry is None:
+            rejected.setdefault(reason, []).append(i)
+        else:
+            prepared.setdefault(entry, None)
+    prepared = list(prepared)
+    logging.info(f"Successfully prepared {len(prepared)} Indicators for Zscaler API "
+                 f"({len(indicators) - len(prepared) - sum(len(v) for v in rejected.values())} duplicates merged)")
+    for reason, ids in rejected.items():
+        logging.info(f"Rejected {len(ids)} indicators: {reason}")
+        write_rejected(f"not pushed: {reason}", ids)
+    return prepared, sum(len(v) for v in rejected.values())
 
 
 
