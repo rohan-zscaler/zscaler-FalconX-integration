@@ -129,3 +129,19 @@ def test_steady_small_pulls_are_accepted_even_when_they_take_longer_than_the_gap
     run(monkeypatch, current, current)
     assert run_state.smaller_pull_accepted(24 * 3600, now=t0) is False
     assert run_state.smaller_pull_accepted(24 * 3600, now=t0 + 37 * 3600) is False
+
+
+def test_a_second_bridge_process_exits_75_while_one_holds_the_lock(workdir):
+    # Through `python3 intelbridge`, as cron runs it: the exit status itself.
+    import subprocess
+    import sys
+    from conftest import REPO
+    held = run_state.RunLock()
+    assert held.acquire()
+    try:
+        result = subprocess.run([sys.executable, str(REPO / "intelbridge")], cwd=workdir,
+                                capture_output=True, text=True, timeout=60)
+    finally:
+        held.release()
+    assert result.returncode == 75, result.stderr[-2000:]
+    assert "Another Intel Bridge run is in progress" in result.stderr

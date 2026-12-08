@@ -82,10 +82,12 @@ With `disable_loop=1`, the process exits with status 0 after a clean run and wit
   - indicators from Falcon are not in the category because the URL quota is full (the newest that fit are);
   - indicators were set aside without finding the offending URL;
   - stale indicators were kept because the Falcon pull couldn't be trusted (see step 7 below);
-  - indicators missing after a removal had to be added again, or the category's seed URL couldn't be restored;
-- the run stopped because of pending changes it can't tell are its own (logged as ERROR);
-- another run was in progress (`state/lock`);
+  - indicators missing after a removal had to be added again, the category couldn't be read back after a removal, or its seed URL couldn't be restored;
+  - Falcon returned no usable indicators;
+- the run stopped because of pending changes it can't tell are its own (logged as ERROR): nothing was synced, and if the changes stay pending, someone has to activate or discard them;
 - an error stopped the run (an outage that outlasted the retries, refused credentials, and so on).
+
+It exits with status 75 (`EX_TEMPFAIL`) without signing in anywhere when another run holds `state/lock`. That run is doing the work, so a scheduler that starts runs more often than one takes (hourly cron while a long first run is still going) should treat 75 as success.
 
 Stale indicators that ZIA refuses to remove are logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
 
@@ -155,7 +157,7 @@ Adding before removing means that when the first run after an upgrade rewrites e
 - **Stops on pending changes.** By default, a run now stops when ZIA has pending changes the bridge didn't make. See `activate_pending_changes`.
 - **`%%` in config.ini.** If you wrote `%%` to work around a crash, change it back to `%`.
 - **URL lookups use most of ZIA's documented budget.** While they run, they use about 360 of the 400 `/urlLookup` calls per hour that ZIA documents. Only new indicators are looked up, and recent results are cached. Raise `lookup_interval` if other API clients use the same admin.
-- **Exit status.** With `disable_loop=1`, a degraded or stopped run exits with status 1.
+- **Exit status.** With `disable_loop=1`, a degraded or stopped run exits with status 1. A run that finds another run holding the lock exits with status 75; it used to exit with 1.
 - **Not verified against real traffic.** ZIA's API can't confirm how its URL matching treats:
   - case in paths (for example GitHub raw paths);
   - query strings;

@@ -484,7 +484,7 @@ def test_a_run_that_cannot_take_the_lock_does_not_sign_in(monkeypatch):
             ib.IntelBridge().start()
     finally:
         held.release()
-    assert exit_info.value.code == 1 and signed_in == []
+    assert exit_info.value.code == 75 and signed_in == []
 
 
 def test_the_lock_is_released_after_a_run(monkeypatch):

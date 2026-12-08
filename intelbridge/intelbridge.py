@@ -56,6 +56,11 @@ PENDING_RETRY_SECONDS = 60 * 60
 RECENT_RUN_SECONDS = 5 * 60
 STATUS_LAG_SECONDS = 30
 STATUS_POLL_SECONDS = 5
+# Exit status when another run holds the lock (EX_TEMPFAIL): that run is doing the
+# work, so a scheduler that starts runs more often than one takes (hourly cron, a
+# long first run) gets no false alarm. Stopping for someone else's pending
+# changes stays 1: nothing was synced, and if it persists someone has to act.
+EXIT_LOCKED = 75
 class IntelBridge():
     def __init__(self):
         """Initializes the class and saves start time
@@ -213,9 +218,9 @@ class IntelBridge():
             logging.info("Looping Disabled! Exiting after this run.")
         lock = run_state.RunLock()
         if not lock.acquire():
-            logging.error("Another Intel Bridge run is in progress in this directory (state/lock); not starting.")
+            logging.warning("Another Intel Bridge run is in progress in this directory (state/lock); not starting.")
             if(chron == 1):
-                sys.exit(1)
+                sys.exit(EXIT_LOCKED)
             logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
             pause = PENDING_RETRY_SECONDS
         else:
