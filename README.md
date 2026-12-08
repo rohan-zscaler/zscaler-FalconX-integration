@@ -123,6 +123,7 @@ With `disable_loop=1`, the process exits with status 0 after a clean run and wit
   - stale indicators were kept because the Falcon pull couldn't be trusted (see step 7 below);
   - indicators missing after a removal had to be added again, the category couldn't be read back after a removal, or its seed URL couldn't be restored;
   - Falcon returned no usable indicators;
+  - ZIA didn't show the run's activation as `ACTIVE` within 30 seconds (another admin's pending changes can hold it), so its changes may not be live yet;
 - the run stopped because of pending changes it can't tell are its own, or couldn't activate at its start (logged as ERROR): nothing was synced, and if the changes stay pending, someone has to activate or discard them;
 - an error stopped the run (an outage that outlasted the retries, refused credentials, and so on).
 

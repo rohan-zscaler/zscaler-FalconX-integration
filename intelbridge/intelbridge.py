@@ -287,7 +287,10 @@ class IntelBridge():
         if changed:
             # activate, in the same session that made the changes; the run record
             # is dropped only if ZIA shows ACTIVE
-            _, token, _ = save_changes(token)
+            _, token, status = save_changes(token)
+            if status != "ACTIVE":
+                degraded.append(f"ZIA didn't show the activation as ACTIVE (/status: {status or 'unreadable'}): "
+                                f"another admin's pending changes can hold it, so these changes may not be live yet")
         else:
             logging.info("[Zscaler API] Nothing changed; nothing to activate.")
             # ZIA accepted none of this run's writes, so its record goes now: it

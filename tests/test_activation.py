@@ -14,12 +14,14 @@ import logging
 import math
 
 import pytest
+import requests
 import responses
 
 import intelbridge as ib
 import zscaler.zscaler as zs
 from fake_zia import FakeZia
 from test_dry_run import changes, dry, go, snapshot
+from test_run_safety import _applied_then, attempt
 from test_update import ACTIVATE, AUTH, STATUS, run, urls
 from zscaler import run_state
 
@@ -137,6 +139,27 @@ def test_a_run_whose_activation_never_shows_active_keeps_its_record(monkeypatch,
     assert run_state.unfinished("CUSTOM_01") is not None
 
 
+def test_a_run_whose_activation_never_shows_active_is_degraded(monkeypatch, caplog):
+    current = urls(100, "old")
+    tenant, code = run(monkeypatch, current, current[:90] + urls(20, "new"), hold=math.inf)
+    assert "ACTIVATE" in tenant.actions() and code == 1, "cron must hear that the changes may not be live"
+    assert ("Degraded run: ZIA didn't show the activation as ACTIVE (/status: PENDING): another admin's "
+            "pending changes can hold it, so these changes may not be live yet") in caplog.text
+
+
+def test_a_run_that_fails_after_a_write_keeps_its_record_if_that_activation_is_held(monkeypatch, caplog):
+    # The fail-then-activate path: the run fails anyway (it raises), and the record
+    # stays, as save_changes keeps it, so the next run can recognize the changes.
+    current = urls(100, "old")
+    fake = FakeZia(stored=set(current) | {zs.SEED_URL})
+    _, err = attempt(monkeypatch, current, current + urls(10, "new"), fake=fake,
+                     before_put=_applied_then("504 after applying", fake), hold=math.inf)
+    assert isinstance(err, requests.exceptions.RequestException)
+    assert "activating what it changed so far" in caplog.text
+    assert "answered the activation with INPROGRESS" in caplog.text
+    assert run_state.unfinished("CUSTOM_01") is not None
+
+
 def test_a_run_whose_activation_shows_active_within_the_wait_is_an_ordinary_run(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     current = urls(100, "old")
@@ -145,7 +168,7 @@ def test_a_run_whose_activation_shows_active_within_the_wait_is_an_ordinary_run(
     tenant, code = run(monkeypatch, current, feed, pending_at_start=True, hold=2)
     assert code == 0 and tenant.actions() == ["ACTIVATE", "ADD", "REMOVE", "ACTIVATE"]
     assert tenant.live == set(feed) | {zs.SEED_URL} and run_state.unfinished() is None
-    assert caplog.text.count("Changes activated") == 2
+    assert caplog.text.count("Changes activated") == 2 and "Degraded run" not in caplog.text
     # The last activation went live on /status before the logout, not through it.
     last = max(i for i, r in enumerate(tenant.requests) if r == ("POST", "/api/v1/status/activate"))
     assert tenant.requests[last + 1:] == [("GET", "/api/v1/status")] * 2 + [("DELETE", "/api/v1/authenticatedSession")]
