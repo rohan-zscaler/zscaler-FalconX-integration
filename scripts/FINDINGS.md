@@ -224,3 +224,27 @@ PR 0 was rebuilt (force-pushed as `fix/pr0-hotfixes`) with all of it fixed. 34 o
 | A2 | One activation; the seed loss was isolated to 1 URL; exit 1 (degraded, correctly) |
 | B2 | Seed restored; 699 removed; 492 pushed (466 distinct); one activation; 2m 22s; exit 0 |
 | C | Empty pull: nothing removed or activated; exit 1; the category stayed 466/ACTIVE |
+
+## PR 1 acceptance (fork `main` @ `31538a3`, `limit=500`, same tenant, 2026-12-08)
+
+PR 1 (diff sync) and PR 6 (regular packages) were merged after four adversarial review rounds and a deployment review. The final suite has 315 tests. A strict mutation run killed 163 of 164 mutants (`scripts/mutation/`); the survivor, P07, is equivalent.
+
+All runs were made from `run/pr1`. `observe.py` polled `/status` and the category every 10 s.
+
+| Run (local time) | Result |
+|---|---|
+| 21:27, first PR 1 run on PR 0's entries | The category went from 466 to 244. One activation; PENDING for about 11 s. (The console output wasn't kept.) |
+| 21:30, steady state | Falcon pull before the ZIA sign-in. 216 kept; 41 looked up, 105 from the cache; 34 added, then 27 stale removed; one activation; 25 s. 244 → 251 |
+| 21:31, steady state | 239 kept; 18 added, 11 removed. The observer caught it between the two writes: 251 → 269 PENDING → 258 ACTIVE. Add-first, as designed |
+| 21:33 and 21:34, steady state | 230 and 251 kept; 32/27 and 11/11 added/removed; one activation each; exit 0 |
+| 21:39, a pending change held by the same admin (`hold_pending.py`) | Pulled, signed in, stopped: "cannot tell are its own". No writes, exit 1 |
+
+**Lessons for running it:**
+- The live config has `[CHRON] disable_loop=0`. A copy of it makes every run a looping process that sleeps 12 hours after its cycle; three were left running by accident. For acceptance runs, set `disable_loop=1` in the copy.
+- Testing "someone else's pending change" through the portal was inconclusive: it wasn't clear whether the edit was saved, or by which admin. `hold_pending.py` makes the pending change itself and keeps its session alive. Create its stop file within about 5 minutes of the bridge run: the stopped run's session expires then, and ZIA would activate the held change.
+- The holder was interrupted before its cleanup, so a `ProbeTest-*-acceptance-*` category was left in the tenant. Run `zia_probe.py cleanup` to delete all probe categories.
+
+**Still unverified:**
+- whether `/status`, and activation, cover pending changes made by other admins;
+- traffic matching: case in paths, query strings, a bare IP on every port;
+- the lock across real concurrent runs on the tenant. Real-process tests cover it; it wasn't run live.
