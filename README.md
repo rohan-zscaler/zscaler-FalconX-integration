@@ -45,6 +45,7 @@ hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https:
 username=Your ZIA Username
 password=Your ZIA Password
 token=Your ZIA API token
+category_name=Optional. Name of the custom URL category the bridge keeps (Default CrowdStrike); see below before changing it
 lookup_interval=Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour)
 lookup_cache_days=Optional. Days to remember each URL lookup result (Default 7; 0 turns the cache off)
 skip_zscaler_flagged=Optional. true skips URLs that Zscaler already flags as malicious (Default true); false pushes every indicator and makes no lookups
@@ -60,36 +61,125 @@ max_retries=Retries after a connection error, a timeout or a 5xx from ZIA, or a 
 retry_backoff=Seconds before the first retry; the wait doubles on each retry (Default 30)
 ```
 
+**`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, a `CrowdStrike` category left by an older version of the bridge is used as before.
+
 The `[HTTP]` section is optional: if it, or any value in it, is missing, the defaults above are used, so existing config files keep working. Invalid values (for example a negative timeout) stop the Intel Bridge at startup with a message naming the setting. With the defaults, a request that keeps failing is retried after 30, 60, 120, 240 and 480 seconds before the run stops with an error.
 # Running the Integration
-With Python 3.10+ installed:
+With Python 3.10+ installed, from the directory that holds `config.ini`:
 ```bash
 python3 intelbridge
 ```
+Before the first run, `--preflight` checks that the credentials and permissions work, and `--dry-run` shows what the run would change. Neither writes to ZIA or activates anything. Run them as the user the bridge runs as (for example `sudo -u intelbridge python3 intelbridge --preflight`): whichever runs first creates `logs/` and `state/`, readable only by its own user.
 
+## Preflight
+```bash
+python3 intelbridge --preflight
+```
+A preflight checks what a run depends on and writes nothing. Each check is logged as PASS, WARN, FAIL or SKIP (not checked):
+- `state/`, `logs/rejected_log/` and `logs/data_log/` are writable;
+- the Falcon API client is accepted and may read indicators (it reports how many high-confidence indicators of the configured `type` there are);
+- the ZIA sign-in works;
+- `/status`: pending changes are a warning, since a run would stop on them;
+- the category exists (or the first run will create it), and a `category_name` doesn't name someone else's category;
+- the URL quota can be read, and has room for `limit` indicators;
+- `/urlLookup` answers, when runs make lookups;
+- the ZIA admin's role, where the admin may read administrator management (`/adminUsers`, `/adminRoles/lite`): an auditor role fails, policy access other than `READ_WRITE` is a warning, and a reply that doesn't show the role's permissions is SKIP. On the tenant tested, `/adminRoles/lite` returned the role's name but not its permissions, so expect SKIP. Whether the admin may edit URL categories and activate can't be checked without writing, so a real run shows that.
+
+It exits with status 1 if any check failed, 75 if another run holds the lock, and 0 otherwise. It takes the lock like a run; if it can't create `state/lock`, it fails at once, without signing in to ZIA. It writes nothing to ZIA, to `state/` or to the rejected and data logs: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. At the end it reads `/status` again, and logs out only if nothing is pending, since a logout would activate pending changes; otherwise it leaves its session to expire. Each ZIA request is sent once, without the retries and new sessions a run uses: a check that keeps failing fails in seconds and leaves no extra sessions behind. A 429 is still waited out, and a `/urlLookup` that is rate limited or unavailable is a warning, since a run waits or retries.
+
+## Dry run
+```bash
+python3 intelbridge --dry-run
+```
+A dry run does what a run does up to its first change, then reports and exits instead. It pulls from Falcon, signs in to ZIA, checks for pending changes, reads the category and the quota, looks up the new indicators and applies the trust guard. Then it logs:
+- the category and how many entries it holds, or that a real run would create it;
+- the Falcon pull, and how many indicators are kept (in the feed and already in the category), new (and how many of those Zscaler already flags), stale and evicted (kept ones retired to make room when the quota is full; they aren't counted as kept);
+- the trust guard's verdict, with the numbers it compared;
+- the quota budget: how many URLs fit, before and after the removals;
+- what a real run would do, and the exit status it would have.
+
+It doesn't write to ZIA, create the category or activate anything: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. It writes nothing to `logs/rejected_log/` or `logs/data_log/`; its own log in `logs/` is the only file it writes there. It leaves `state/` as it was: it doesn't record the pull as trusted, start or advance the count of much smaller pulls, or write or delete `run_state.json`. It does save new URL lookup results in `lookup_cache.json`. They are the verdicts a real run would cache, so the real run that follows doesn't look the same URLs up again. Its lookups count against ZIA's `/urlLookup` budget like a real run's.
+
+A dry run takes the lock like a real run (status 75 if another run holds it) and runs once even in looping mode. While it runs, scheduled runs exit 75 and do nothing, and at a high `limit` a dry run's lookups can take hours. It stops where a real run would stop for pending changes, with status 1. Otherwise it exits with the status a real run would have, as far as that is known before writing: 1 if the plan already makes the run degraded (removals held back, indicators left out for the quota, no usable indicators), 0 if not. ZIA can still refuse URLs during the real run.
+
+It signs in to ZIA like a real run, so what follows about a dedicated admin applies to it too. At the end it reads `/status` again. If changes became pending while it ran (someone started editing during the lookups), it reports that a real run would stop before its first write, exits with status 1 and doesn't log out, since a logout would activate those changes. If nothing is pending, it logs out. If changes were pending when it started, it never logs out and leaves its session to expire, as a run that stops does.
+
+## Working directory and `state/`
 Run it from the directory that holds `config.ini` (under cron, `cd` there first): `logs/` and `state/` are found relative to it. `state/` must be writable and must persist between runs (in a container, put it on a volume). It is readable only by the user running the bridge and holds:
 - `lookup_cache.json`: recent URL lookup results.
 - `last_run.json`: the number of distinct indicators in the last trusted Falcon pull and the `limit` it was pulled with, and, while Falcon returns a much smaller feed, since when.
 - `run_state.json`: present only while a run has changes that aren't activated yet, with a few of the URLs it was about to add and remove. A run that fails part way activates what it has changed so far, so this file outlives a run only when that activation fails too, or when the run is killed.
-- `lock`: held from signing in to activating, so two runs started from the same directory can't overlap. It is not held while looping mode waits between cycles. It needs `fcntl` (Linux, macOS) and a filesystem that supports it; otherwise a warning is logged and runs aren't locked.
+- `lock`: held from signing in to activating, so two runs started from the same directory can't overlap. It is not held while looping mode waits between cycles. It needs `fcntl` (Linux, macOS) and a filesystem that supports it; otherwise a warning is logged and runs aren't locked. On a network filesystem the lock may hold only among processes on one host (NFS mounted with `nolock`, for example, locks locally without an error), so never run the bridge from two hosts against one category.
 
 Deleting `lookup_cache.json` or `last_run.json` is safe; the next run looks indicators up again, or compares what the category would hold with what it holds now. Don't delete `run_state.json` while ZIA shows pending changes: it's how the next run recognizes them as the bridge's own (it checks that some of the writes it describes show in the category), so it can activate them. It is trusted for 2 days; after that, pending changes are treated as someone else's.
 
 **Use a dedicated ZIA admin for the bridge.** Activating pushes live at least all of that admin's pending changes. In tests, ending one of the admin's sessions also activated the admin's other live sessions' pending changes; this was seen for logout, and apparently for expiry too. Only one admin was tested, so whether activation, or the bridge's check for pending changes, covers other admins is unknown. If people use the bridge's admin account in the portal, their unfinished edits can go live together with the bridge's changes. The bridge stops when it sees pending changes it didn't make (`activate_pending_changes`), but its own session still ends, so this check can't fully protect them. Nor can it tell its leftovers apart from changes made on top of them: if an admin activates a stopped run's changes and starts other edits before the bridge runs again, the next run activates those edits too.
 
+## Exit status
 With `disable_loop=1`, the process exits with status 0 after a clean run and with status 1 when:
 - the run was degraded:
   - indicators from Falcon are not in the category because the URL quota is full (the newest that fit are);
   - indicators were set aside without finding the offending URL;
   - stale indicators were kept because the Falcon pull couldn't be trusted (see step 7 below);
-  - indicators missing after a removal had to be added again, or the category's seed URL couldn't be restored;
-- the run stopped because of pending changes it can't tell are its own (logged as ERROR);
-- another run was in progress (`state/lock`);
+  - indicators missing after a removal had to be added again, the category couldn't be read back after a removal, or its seed URL couldn't be restored;
+  - Falcon returned no usable indicators;
+- the run stopped because of pending changes it can't tell are its own (logged as ERROR): nothing was synced, and if the changes stay pending, someone has to activate or discard them;
 - an error stopped the run (an outage that outlasted the retries, refused credentials, and so on).
+
+It exits with status 75 (`EX_TEMPFAIL`) without signing in anywhere when another run holds `state/lock`. That run is doing the work, so a scheduler that starts runs more often than one takes (hourly cron while a long first run is still going) should treat 75 as success.
 
 Stale indicators that ZIA refuses to remove are logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
 
-Don't use a supervisor that restarts the bridge at once after a failure (systemd `Restart=`, a container restart policy): the failed run's session is still open, and when it expires ZIA activates the new run's unfinished changes. Schedule runs with cron, or use looping mode.
+`--preflight` and `--dry-run` have exit statuses of their own; see above.
+
+## Deploying
+**Don't restart a failed run at once.** When a run fails, its ZIA session stays open until the tenant's API session timeout ends it (`apiSessionTimeout` in ZIA's advanced settings; 300 seconds of inactivity on the tenant tested). When it expires, ZIA activates the pending changes of the admin's other live sessions. A run started in the meantime would have its half-made changes activated mid-run. Every step of a run is safe to activate, so this costs no coverage, but it is an activation at a moment nobody chose. So don't let a supervisor restart the bridge right after a failure (systemd `Restart=` without a long `RestartSec=`, a container restart policy). Schedule single runs instead, or use looping mode, which waits an hour after a failed cycle. A schedule makes this unlikely, not impossible: a run that fails within the session timeout before the next scheduled start still leaves its session open into that run.
+
+**cron.** Set `[CHRON] disable_loop=1`, `cd` to the directory that holds `config.ini` (`logs/` and `state/` are found relative to it), and treat exit status 75 as success: it means the previous run is still going, which a long first run can be. For example, every hour:
+```
+0 * * * * cd /opt/intel-bridge && /usr/bin/python3 intelbridge >/dev/null 2>&1; s=$?; [ $s -eq 0 ] || [ $s -eq 75 ] || echo "Intel Bridge exited with status $s; see /opt/intel-bridge/logs/"
+```
+cron mails what a job prints, so this mails only when a run fails, stops or is degraded. The run's own log is in `logs/`, so its console output is discarded.
+
+**systemd.** Use a timer that starts a one-shot service, again with `disable_loop=1`:
+```ini
+# /etc/systemd/system/intel-bridge.service
+[Unit]
+Description=CrowdStrike Falcon to ZIA Intel Bridge (one run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=intelbridge
+WorkingDirectory=/opt/intel-bridge
+ExecStart=/usr/bin/python3 intelbridge
+# Another run in this directory (a manual run, a dry run, a preflight) holds the lock: not a failure.
+SuccessExitStatus=75
+# No Restart=: a failed run's session can activate the next run's changes.
+```
+```ini
+# /etc/systemd/system/intel-bridge.timer
+[Unit]
+Description=Run the Intel Bridge every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+Enable it with `systemctl enable --now intel-bridge.timer`. systemd never runs a second instance of the service: if the timer fires while a run is still going, nothing new starts. A `Type=oneshot` service has no start timeout by default, which a long first run needs. If you run looping mode as a long-running service instead, set `Restart=on-failure` only together with a `RestartSec=` well above the API session timeout (for example `RestartSec=15min`).
+
+**Docker.** The bridge finds `config.ini`, `logs/` and `state/` in its working directory, so set the image's `WORKDIR` to the directory that holds `intelbridge/`, and mount into it:
+- `config.ini`, read-only;
+- `state/` on a named volume or a host directory, so that it persists between containers: it holds the trust guard's baseline, the record that lets a run recognize a stopped run's changes, and the lock;
+- `logs/`, writable, if you want the logs outside the container. The bridge creates `logs/data_log/` and `logs/rejected_log/` if they're missing.
+
+Run the container as a user that can write to `state/` and `logs/`. Run it with `--rm` and no restart policy, started by cron or a systemd timer on the host (`docker run` passes the exit status through). In looping mode the process doesn't exit after a failed cycle (it waits an hour), so a restart policy only acts at boot and after a crash; `--restart=unless-stopped` brings the container back after a reboot, but also restarts it at once after a crash, so single runs from the host's scheduler are the safer choice. Containers on one host that share one `state/` volume can't overlap, because the lock is there; containers with separate `state/` directories, or on different hosts, aren't locked against each other, so never point two of them at the same category.
+
+**Where the log goes.** Besides `logs/`, the bridge writes its log to standard error. Under systemd that goes to the journal and under Docker to `docker logs`, which other users may be able to read (on many systems, members of the `adm` or `systemd-journal` groups), and error messages there can include indicators. If that matters, add `StandardError=null` to the service, or run the container with `--log-driver none`; the log in `logs/` is complete without it.
 
 # How a run works
 
@@ -155,7 +245,7 @@ Adding before removing means that when the first run after an upgrade rewrites e
 - **Stops on pending changes.** By default, a run now stops when ZIA has pending changes the bridge didn't make. See `activate_pending_changes`.
 - **`%%` in config.ini.** If you wrote `%%` to work around a crash, change it back to `%`.
 - **URL lookups use most of ZIA's documented budget.** While they run, they use about 360 of the 400 `/urlLookup` calls per hour that ZIA documents. Only new indicators are looked up, and recent results are cached. Raise `lookup_interval` if other API clients use the same admin.
-- **Exit status.** With `disable_loop=1`, a degraded or stopped run exits with status 1.
+- **Exit status.** With `disable_loop=1`, a degraded or stopped run exits with status 1. A run that finds another run holding the lock exits with status 75; it used to exit with 1.
 - **Not verified against real traffic.** ZIA's API can't confirm how its URL matching treats:
   - case in paths (for example GitHub raw paths);
   - query strings;
@@ -169,7 +259,9 @@ Each new indicator is checked with ZIA's `/urlLookup`. Indicators that Zscaler a
 
 **Logs**
 
-Rejected and skipped indicators are appended to `./logs/rejected_log/`, with the reason for each batch. After each run the log reports counts like these (illustrative):
+Each run writes its log to `./logs/`. Rejected and skipped indicators are appended to `./logs/rejected_log/`, with the reason for each batch. Log files are created readable only by the user running the bridge, like the files in `state/` (files from older versions keep their permissions). The log names the ZIA user only by its domain (`****@example.com`) and the Falcon client ID only by its last 4 characters. `logs/`, `logs/data_log/` and `logs/rejected_log/` are created if they are missing.
+
+After each run the log reports counts like these (illustrative):
 
 ```
 Indicators from Falcon: 1000 (864 distinct, 0 unusable);

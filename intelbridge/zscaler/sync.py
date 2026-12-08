@@ -36,6 +36,7 @@ class SyncPlan:
     held_back: str    # why stale URLs may not be removed, if they may not
     trusted: bool     # whether this pull may be used to remove anything at all
     smaller: bool = False   # trusted only because a much smaller feed persisted
+    distrust: str = ""      # why the pull isn't trusted, even with nothing stale to hold back
     evicted: list = field(default_factory=list)   # kept URLs retired to make room
 
 
@@ -80,7 +81,7 @@ def plan_sync(candidates, current, pull_complete, baseline=None, accept_smaller=
                         f"(below {MIN_REPLACEMENT_RATIO:.0%})")
     held_back = distrust if stale else ""
     return SyncPlan(keep=keep, new=new, stale=stale, remove=bool(stale) and not distrust,
-                    held_back=held_back, trusted=not distrust, smaller=smaller)
+                    held_back=held_back, trusted=not distrust, smaller=smaller, distrust=distrust)
 
 
 def newest_that_fit(plan, candidates, to_add, slots):

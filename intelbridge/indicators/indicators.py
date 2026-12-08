@@ -293,6 +293,26 @@ def prepare_indicators(indicators):
 
 
 
+def check_falcon(falcon):
+    """For --preflight: whether Falcon accepts the API client and its Indicators read scope.
+
+    Asks for one indicator ID with the filter a run uses.
+    falcon - falconpy APIHarness (it signs in on the first command)
+    returns: (True, how many high-confidence indicators of the configured type there are, or None)
+             or (False, why not)
+    """
+    returned = falcon.command("QueryIntelIndicatorIds", parameters={
+        "limit": 1, "filter": f"type:'{cs_indicator_type}'+malicious_confidence:'high'"})
+    status = returned.get("status_code")
+    body = returned.get("body") or {}
+    if status == 200:
+        total = ((body.get("meta") or {}).get("pagination") or {}).get("total")
+        return True, total if isinstance(total, int) and not isinstance(total, bool) else None
+    errors = [str(e.get("message")) for e in body.get("errors") or [] if isinstance(e, dict)]
+    reason = "; ".join(errors) or getattr(falcon, "token_fail_reason", None) or "no reason given"
+    return False, f"QueryIntelIndicatorIds answered HTTP {status}: {reason}"
+
+
 def _next_page_params(next_page):
     """Query parameters of a Next-Page header, values decoded but otherwise unchanged.
 

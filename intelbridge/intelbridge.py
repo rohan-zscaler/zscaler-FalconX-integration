@@ -18,20 +18,26 @@ r"""
 intelbridge.py
 Main object in module; Handles intel bridge initialization and execution
 """
+import contextlib
+import dataclasses
 import logging
+import os
 import time
 import configparser
 import sys
 import indicators.indicators as ind
 from indicators.indicators import get_indicators, prepare_indicators #, write_data
 import zscaler.zscaler as zia
-from zscaler.zscaler import (SEED_URL, empty_counts, get_remaining_quota, get_status, look_up_indicators,
-                             push_indicators, read_category, save_changes, validate_category)
+from zscaler.zscaler import (SEED_URL, check_lookup, empty_counts, get_remaining_quota, get_status,
+                             look_up_indicators, push_indicators, read_admin_role, read_category, save_changes,
+                             validate_category)
 from zscaler.sync import SMALLER_PULL_ACCEPTED_AFTER_SECONDS, newest_that_fit, plan_sync
 from zscaler import run_state
+import util.util as utils
+import auth.auth as auth
 from auth.auth import cs_auth, zs_logout
-from auth.auth import zs_auth
-from util.util import config_flag, convert, next_hour, write_rejected
+from auth.auth import zs_auth, zs_username
+from util.util import config_flag, convert, masked, next_hour, write_rejected
 
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
@@ -56,13 +62,56 @@ PENDING_RETRY_SECONDS = 60 * 60
 RECENT_RUN_SECONDS = 5 * 60
 STATUS_LAG_SECONDS = 30
 STATUS_POLL_SECONDS = 5
+# Exit status when another run holds the lock (EX_TEMPFAIL): that run is doing the
+# work, so a scheduler that starts runs more often than one takes (hourly cron, a
+# long first run) gets no false alarm. Stopping for someone else's pending
+# changes stays 1: nothing was synced, and if it persists someone has to act.
+EXIT_LOCKED = 75
+
+
+@contextlib.contextmanager
+def read_only():
+    """While it lasts, nothing in ZIA or state/ changes (--dry-run, --preflight).
+
+    ZIA requests other than reads are refused before they are sent (signing in and
+    out still work), state/ records are neither written nor deleted, and nothing is
+    written to logs/rejected_log/ or logs/data_log/. The lock works as usual, and
+    the lookup cache is still saved: its verdicts are the ones a real run would cache.
+    """
+    zia.READ_ONLY = run_state.READ_ONLY = utils.READ_ONLY = True
+    try:
+        yield
+    finally:
+        zia.READ_ONLY = run_state.READ_ONLY = utils.READ_ONLY = False
+
+
+@contextlib.contextmanager
+def single_attempts():
+    """While it lasts, each ZIA request is sent once (--preflight).
+
+    No retries after a connection error, a timeout or a 5xx, and no new session
+    when ZIA ends one: a check that keeps failing then can't take minutes, or open
+    sessions whose expiry could activate pending changes. A 429 is still waited out.
+    """
+    saved = zia.http_settings, auth.http_settings, zia.MAX_AUTH_RETRIES
+    zia.http_settings = dataclasses.replace(zia.http_settings, max_retries=0)
+    auth.http_settings = dataclasses.replace(auth.http_settings, max_retries=0)
+    zia.MAX_AUTH_RETRIES = 0
+    try:
+        yield
+    finally:
+        zia.http_settings, auth.http_settings, zia.MAX_AUTH_RETRIES = saved
+
+
 class IntelBridge():
-    def __init__(self):
+    def __init__(self, dry_run=False):
         """Initializes the class and saves start time
+        dry_run - True to plan one run and report it, changing nothing (--dry-run)
         returns: N/A
         """
         logging.info("Initializing Intel Bridge")
         self.start_time = int(time.time())
+        self.dry_run = dry_run
         return
 
     def pull(self, falcon, deleted):
@@ -209,13 +258,15 @@ class IntelBridge():
         """
         logging.info(f"Starting Pull/Prepare/Push Loop # {loop} "
                      f"With {'deleted' if deleted else 'new'} indicators")
-        if(chron == 1):
+        if self.dry_run:
+            logging.info("Dry run: planning one run without changing anything in ZIA, then exiting.")
+        elif(chron == 1):
             logging.info("Looping Disabled! Exiting after this run.")
         lock = run_state.RunLock()
         if not lock.acquire():
-            logging.error("Another Intel Bridge run is in progress in this directory (state/lock); not starting.")
-            if(chron == 1):
-                sys.exit(1)
+            logging.warning("Another Intel Bridge run is in progress in this directory (state/lock); not starting.")
+            if chron == 1 or self.dry_run:
+                sys.exit(EXIT_LOCKED)
             logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
             pause = PENDING_RETRY_SECONDS
         else:
@@ -232,7 +283,14 @@ class IntelBridge():
         return deleted, loop + 1
 
     def _etl_cycle(self, falcon, zs_token, deleted, loop):
-        """One pull, plan and sync. returns: seconds to wait before the next cycle (looping mode)."""
+        """One pull, plan and sync. returns: seconds to wait before the next cycle (looping mode).
+
+        A dry run follows the same steps up to the sync, under read_only(): it
+        doesn't create the category or activate anything, reports the plan instead
+        of syncing, and exits.
+        """
+        if self.dry_run and not (zia.READ_ONLY and run_state.READ_ONLY and utils.READ_ONLY):
+            raise RuntimeError("A dry run must run inside read_only().")
         start = int(time.time())
         # Falcon first: a Falcon problem (a wrong secret, a missing scope) then stops
         # the run before anything changes in ZIA, and a long pull doesn't leave a
@@ -258,7 +316,12 @@ class IntelBridge():
         if pending and marker is None and not activate_pending_changes:
             return self.stop_for_pending_changes(deleted, loop)
         # Create a missing category only when that can't mix with someone else's changes.
-        category, zs_token = validate_category(zs_token, create=not pending or activate_pending_changes)
+        create = not pending or activate_pending_changes
+        category, zs_token = validate_category(zs_token, create=create and not self.dry_run)
+        if category is None and create and self.dry_run:
+            # A real run would create it here: plan against the new, empty category.
+            category = {'id': None, 'content': {'urls': [], 'dbCategorizedUrls': [], 'has_seed': True,
+                                                'created': True}}
         if category is None:
             if marker and marker.get("category") is None:
                 # A record of creating the category, which doesn't exist: that create
@@ -276,20 +339,27 @@ class IntelBridge():
             run_state.mark_finished()
         if pending and not ours and not activate_pending_changes:
             return self.stop_for_pending_changes(deleted, loop)
+        activate_first = None
         if pending or content.get('created'):
             # Activate what is already pending now: the category this run just
             # created, an earlier run's unfinished changes, or (with
             # activate_pending_changes) someone else's. The rest of the run is then
             # an ordinary one: anything that becomes pending from here on stops it
             # before its first write.
-            if ours:
-                logging.warning("A previous run of the bridge stopped before activating; activating "
-                                "its pending changes now.")
-            elif pending:
-                logging.warning("ZIA has pending changes from another session; activate_pending_changes = "
-                                "true, so they are activated now.")
-            _, zs_token = save_changes(zs_token, logout=False)
-            zs_token = self._wait_for_active(zs_token)
+            if self.dry_run:
+                activate_first = ("create the category and activate it" if content.get('created') else
+                                  "activate a previous run's unfinished changes" if ours else
+                                  "activate the pending changes from another session "
+                                  "(activate_pending_changes = true)")
+            else:
+                if ours:
+                    logging.warning("A previous run of the bridge stopped before activating; activating "
+                                    "its pending changes now.")
+                elif pending:
+                    logging.warning("ZIA has pending changes from another session; activate_pending_changes "
+                                    "= true, so they are activated now.")
+                _, zs_token = save_changes(zs_token, logout=False)
+                zs_token = self._wait_for_active(zs_token)
         current = content['urls']
         plan = plan_sync(candidates, current, complete)
         # Only URLs that aren't in the category yet are looked up.
@@ -315,6 +385,10 @@ class IntelBridge():
             logging.warning(f"Not removing {len(plan.stale)} stale indicators: {plan.held_back}.")
             degraded.append(f"removals held back: {plan.held_back}")
         remaining, zs_token = get_remaining_quota(zs_token)
+        if remaining is not None and category['id'] is None:
+            # A dry run's stand-in: a real run creates the category with the seed
+            # URL, which takes a slot.
+            remaining = max(0, remaining - 1)
         free = None
         over_budget = []
         quota_full = False      # the newest indicators that fit were chosen (newest_that_fit)
@@ -347,6 +421,10 @@ class IntelBridge():
                                 f"the {len(over_budget)} oldest new indicators are not added.")
                 write_rejected("custom URL quota full", over_budget)
                 degraded.append(f"{len(over_budget)} indicators skipped: custom URL quota full")
+        if self.dry_run:
+            self._end_dry_run(zs_token, pending, activate_first, category, indicators, candidates, n_unusable,
+                              complete, plan, baseline, size, to_add, n_flagged, remaining, free, quota_full,
+                              over_budget, degraded)
         if to_add or plan.remove:
             # ZIA may have gained pending changes since the start (someone began editing).
             status, zs_token = get_status(zs_token)
@@ -418,6 +496,259 @@ class IntelBridge():
         logging.info(f"Looping enabled. Sleeping for 12 hours...Next update:{next_hour()}.\n")
         return CYCLE_SECONDS
 
+    def _status_before_logout(self, token):
+        """/status read just before ending a session, with the wait a run makes when one stopped moments ago.
+        returns: (status, or None if it can't be read; token)
+        """
+        try:
+            status, token = get_status(token)
+            if status == "ACTIVE" and run_state.started_within(RECENT_RUN_SECONDS):
+                time.sleep(STATUS_LAG_SECONDS)
+                status, token = get_status(token)
+            return status, token
+        except Exception as err:
+            logging.warning(f"[Zscaler API] Could not read /status before logging out ({err}).")
+            return None, token
+
+    def _log_out_if_nothing_pending(self, token, status, who):
+        """End the session only if /status (from _status_before_logout) showed ACTIVE.
+
+        A logout activates every pending change of this admin, so with changes
+        pending, or /status unknown, the session is left to expire instead.
+        """
+        if status != "ACTIVE":
+            logging.info(f"{who}: not logging out, since a logout would activate pending changes "
+                         f"(/status: {status or 'unreadable'}); the session expires on its own.")
+            return
+        try:
+            zs_logout(token)
+        except Exception as err:
+            logging.warning(f"[Zscaler API] Session cleanup failed: {err}")
+
+    def _end_dry_run(self, token, pending, activate_first, category, indicators, candidates, n_unusable,
+                     complete, plan, baseline, size, to_add, n_flagged, remaining, free, quota_full,
+                     over_budget, degraded):
+        """Report what a real run would do from here, end the session and exit.
+
+        The exit status is the one a real run would have, as far as it is known
+        before writing: ZIA can still refuse URLs during a real run.
+        """
+        content = category['content']
+        current = content['urls']
+        removals = (len(plan.stale) + len(plan.evicted)) if plan.remove else 0
+        # The lookups can take long: someone may have started editing meanwhile. A real
+        # run reads /status again before its first write, and a logout now would
+        # activate those changes.
+        status_now, token = (None, token) if pending else self._status_before_logout(token)
+        stops = (not pending and status_now != "ACTIVE" and bool(to_add or plan.remove)
+                 and not activate_pending_changes)
+        reasons = list(degraded)
+        if quota_full and len(over_budget) + len(plan.evicted) > 0:
+            reasons.append(f"{len(over_budget) + len(plan.evicted)} indicators from Falcon would not be in the "
+                           f"category: custom URL quota full (the newest that fit would be)")
+        if not candidates:
+            reasons.append("no usable indicators from Falcon")
+        if category['id'] is None:
+            where = f"{zia.zs_url_category}: doesn't exist; a real run would create it"
+        else:
+            where = (f"{zia.zs_url_category} ({category['id']}), {len(current)} entries"
+                     + ("" if content.get('has_seed', True) else "; its seed URL is missing"
+                        + (" and would be restored before removing" if plan.remove else "")))
+        compared = (f"{len(candidates)} distinct indicators against {baseline} in the last trusted pull"
+                    if baseline is not None else
+                    f"{size} indicators the category would hold for the feed against the {len(current)} it holds")
+        if plan.trusted:
+            trust = (f"trusted, accepted as the feed's new size after persisting ({compared})" if plan.smaller
+                     else f"trusted ({compared})")
+        else:
+            trust = f"not trusted: {plan.distrust}; nothing would be removed"
+        if remaining is None:
+            quota = "unknown (a real run adds first and lets ZIA refuse what doesn't fit)"
+        else:
+            quota = (f"{remaining} more URLs fit; room for {free} new indicators before removing"
+                     + (f", {free + len(plan.stale)} after" if plan.remove and not quota_full else ""))
+        if quota_full:
+            quota += (f". Full: the {len(plan.evicted)} oldest kept indicators would be retired to make room"
+                      f" and {len(over_budget)} new ones left out")
+        elif over_budget:
+            quota += f". {len(over_budget)} new indicators would be left out"
+        seed = plan.remove and not content.get('has_seed', True)
+        steps = ([activate_first] if activate_first else []) + \
+                ([f"add {len(to_add)}"] if to_add else []) + \
+                ([f"remove {removals} ({len(plan.stale)} stale, {len(plan.evicted)} retired)"] if removals else [])
+        if to_add or removals or seed:
+            would = ", ".join(steps) + (", read the category back" if removals else "") + ", then activate"
+        else:
+            would = ", ".join(steps) + " and change nothing else" if steps else "change nothing and not activate"
+        if stops:
+            would = (f"stop before its first write: /status now shows {status_now or 'nothing readable'}, so "
+                     f"changes became pending while this dry run ran; the plan was to {would}")
+            reasons = ["stopped: changes became pending that it can't tell are its own"]
+        if pending:
+            pending_line = "yes"
+        elif status_now == "ACTIVE":
+            pending_line = "none"
+        else:
+            pending_line = f"none at the start; now {status_now or 'unknown (/status unreadable)'}"
+        kept = f"{len(plan.keep) - len(plan.evicted)}" + (
+            f" (and {len(plan.evicted)} more in the feed would be retired: see Evicted)" if plan.evicted else "")
+        code = 1 if reasons else 0
+        logging.info(f"Dry run: nothing was written to ZIA or activated, and state/ is as it was "
+                     f"(new URL lookup results were cached).\n"
+                     f"Category: {where};\n"
+                     f"Pending changes: {pending_line};\n"
+                     f"Indicators from Falcon: {len(indicators)} ({len(candidates)} distinct, {n_unusable} unusable)"
+                     f"{'' if complete else '; the pull ended early'};\n"
+                     f"Kept: {kept};\n"
+                     f"New: {len(plan.new)} ({n_flagged} already flagged by Zscaler, skipped; "
+                     f"{len(to_add)} would be added);\n"
+                     f"Stale: {len(plan.stale)};\n"
+                     f"Evicted: {len(plan.evicted)};\n"
+                     f"Trust guard: {trust};\n"
+                     f"URL quota: {quota};\n"
+                     f"A real run would: {would}.\n"
+                     f"Exit status a real run would have: {code}"
+                     + (" (" + "; ".join(reasons) + ")" if reasons else "")
+                     + ". ZIA can still refuse URLs during a real run.")
+        self._log_out_if_nothing_pending(token, status_now, "Dry run")
+        sys.exit(code)
+
+    def preflight(self):
+        """--preflight: check that a run can work, changing nothing.
+
+        Checks state/ and logs/, the Falcon API client and its scope, the ZIA
+        sign-in, /status, the category, the URL quota, URL lookups (when runs make
+        them) and, where this admin may read it, the admin's role. Each check is
+        logged as PASS, WARN, FAIL or SKIP (not checked). Runs under read_only()
+        and holds the lock, like a run, since its ZIA session ending could activate
+        a running run's changes.
+        returns: exit status: 1 if a check failed, 75 if another run holds the lock, else 0
+        """
+        verdicts = []
+
+        def report(verdict, what, detail):
+            verdicts.append(verdict)
+            level = {"WARN": logging.WARNING, "FAIL": logging.ERROR}.get(verdict, logging.INFO)
+            logging.log(level, f"Preflight: {verdict} {what}: {detail}")
+        lock = run_state.RunLock()
+        try:
+            held = lock.acquire()
+        except OSError as err:
+            # Without the lock, a run may be in progress: this session's end could
+            # activate its changes. Nothing else is checked.
+            report("FAIL", "state/", f"can't create state/lock ({err}); nothing else is checked without it")
+            logging.info("Preflight: 0 passed, 0 warnings, 1 failed, 0 not checked.")
+            return 1
+        if not held:
+            logging.warning("Another Intel Bridge run is in progress in this directory (state/lock); not checking.")
+            return EXIT_LOCKED
+        try:
+            with read_only(), single_attempts():
+                self._preflight_checks(report)
+        finally:
+            lock.release()
+        counts = {v: verdicts.count(v) for v in ("PASS", "WARN", "FAIL", "SKIP")}
+        logging.info(f"Preflight: {counts['PASS']} passed, {counts['WARN']} warnings, {counts['FAIL']} failed, "
+                     f"{counts['SKIP']} not checked.")
+        return 1 if counts['FAIL'] else 0
+
+    def _preflight_checks(self, report):
+        """The checks of preflight(); report(verdict, what, detail) records each."""
+        logging.info(f"Preflight: category {zia.zs_url_category}, limit {ind.limit}, indicator type "
+                     f"{ind.cs_indicator_type}, {'single run' if chron == 1 else 'looping'} mode.")
+        for d in ("state", "logs/rejected_log", "logs/data_log"):
+            if os.path.isdir(d) and os.access(d, os.W_OK):
+                report("PASS", f"{d}/", "writable")
+            else:
+                report("FAIL", f"{d}/", "missing or not writable by this user")
+        try:
+            ok, detail = ind.check_falcon(cs_auth())
+        except Exception as err:
+            ok, detail = False, f"{type(err).__name__}: {err}"
+        if ok:
+            report("PASS", "Falcon API", f"the API client may read indicators; "
+                   f"{'an unknown number of' if detail is None else detail} high-confidence "
+                   f"{ind.cs_indicator_type} indicators (limit {ind.limit})")
+        else:
+            report("FAIL", "Falcon API", f"{detail}. The API client needs Indicators (Falcon Intelligence): Read.")
+        try:
+            token = zs_auth()
+        except Exception as err:
+            report("FAIL", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}: {type(err).__name__}: {err}")
+            for what in ("ZIA /status", "category", "URL quota", "URL lookup", "ZIA admin role"):
+                report("SKIP", what, "needs a ZIA session")
+            return
+        report("PASS", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}")
+        status = None
+        try:
+            status, token = get_status(token)
+            if status == "ACTIVE":
+                report("PASS", "ZIA /status", "ACTIVE: nothing is pending")
+            else:
+                report("WARN", "ZIA /status", f"{status}: changes are pending. A run now stops, unless they are "
+                       f"a previous run's that it can recognize (state/run_state.json) or "
+                       f"activate_pending_changes = true")
+        except Exception as err:
+            report("FAIL", "ZIA /status", f"{type(err).__name__}: {err}")
+        current = []
+        try:
+            category, token = validate_category(token, create=False)
+            if category is None:
+                report("PASS", "category", f"{zia.zs_url_category} doesn't exist yet; the first run creates it")
+            else:
+                current = category['content']['urls']
+                report("PASS", "category", f"{zia.zs_url_category} ({category['id']}), {len(current)} entries"
+                       + ("" if category['content'].get('has_seed', True)
+                          else "; its seed URL is missing, and a run restores it before removing"))
+        except Exception as err:
+            report("FAIL", "category", f"{type(err).__name__}: {err}")
+        try:
+            remaining, token = get_remaining_quota(token)
+            if remaining is None:
+                report("WARN", "URL quota", "couldn't be read; runs go on without a quota budget, adding first "
+                       "and letting ZIA refuse what doesn't fit")
+            elif remaining + len(current) < ind.limit:
+                report("WARN", "URL quota", f"{remaining} more URLs fit, so the category can hold at most "
+                       f"{remaining + len(current)} indicators, fewer than limit {ind.limit}. Once it is full it "
+                       f"holds the newest that fit, and runs exit with status 1")
+            else:
+                report("PASS", "URL quota", f"{remaining} more URLs fit")
+        except Exception as err:
+            report("FAIL", "URL quota", f"{type(err).__name__}: {err}")
+        if not zia.SKIP_ZSCALER_FLAGGED:
+            report("SKIP", "URL lookup", "skip_zscaler_flagged = false: runs make no lookups")
+        else:
+            try:
+                code = check_lookup(token)
+                if code == 200:
+                    report("PASS", "URL lookup", "POST /urlLookup answered HTTP 200")
+                elif code == 429 or code >= 500:
+                    report("WARN", "URL lookup", f"POST /urlLookup answered HTTP {code}; a run waits or retries")
+                else:
+                    report("FAIL", "URL lookup", f"POST /urlLookup answered HTTP {code}")
+            except Exception as err:
+                report("FAIL", "URL lookup", f"{type(err).__name__}: {err}")
+        try:
+            role, why = read_admin_role(token, zs_username)
+        except Exception as err:
+            role, why = None, f"{type(err).__name__}: {err}"
+        if role is None:
+            report("SKIP", "ZIA admin role", f"{why}. Whether this admin may edit URL categories and activate "
+                   f"shows only when a run writes")
+        elif role.get('isAuditor') or role.get('adminIsAuditor'):
+            report("FAIL", "ZIA admin role", f"{role.get('name')} is an auditor role, which can't change anything")
+        elif role.get('policyAccess') is None:
+            report("SKIP", "ZIA admin role", f"the role {role.get('name')} is found, but the reply doesn't show its "
+                   f"permissions. Whether this admin may edit URL categories and activate shows only when a "
+                   f"run writes")
+        elif role['policyAccess'] != "READ_WRITE":
+            report("WARN", "ZIA admin role", f"{role.get('name')} has policy access {role['policyAccess']}; "
+                   f"editing URL categories may need READ_WRITE")
+        else:
+            report("PASS", "ZIA admin role", f"{role.get('name')}, policy access {role['policyAccess']}")
+        status, token = self._status_before_logout(token)
+        self._log_out_if_nothing_pending(token, status, "Preflight")
+
     def _wait_for_active(self, token):
         """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation. returns: token"""
         waited = 0
@@ -433,6 +764,7 @@ class IntelBridge():
         returns: seconds to wait before trying again (looping mode)
         """
         logging.error(
+            ("Dry run: a real run would stop here. " if self.dry_run else "") +
             "ZIA has changes pending that this bridge cannot tell are its own (an admin editing in the "
             "portal, another API client, or a bridge run that stopped more than "
             f"{run_state.MAX_UNFINISHED_AGE_SECONDS // 86400} days ago). The bridge is not changing or "
@@ -442,15 +774,19 @@ class IntelBridge():
             "This cannot fully protect those changes: in tests, when a session of an admin ended "
             "(logout, and apparently expiry), ZIA activated that admin's other live sessions' pending "
             "changes, and this run's own session will expire. Give the bridge its own ZIA admin.")
-        if(chron == 1):
+        if chron == 1 or self.dry_run:
             sys.exit(1)
         logging.info(f"Trying again in {PENDING_RETRY_SECONDS // 60} minutes.")
         return PENDING_RETRY_SECONDS
 
     def start(self):
-        """Starts the main runtime loop (etl_loop)
+        """Starts the main runtime loop (etl_loop); a dry run plans one cycle and exits.
         returns: N/A
         """
+        if self.dry_run:
+            with read_only():
+                self.etl_loop(None, None, False, 1)     # exits
+            return
         deleted = False
         loop = 1
         while(True):

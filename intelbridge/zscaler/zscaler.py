@@ -21,7 +21,18 @@ config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 zs_config = config['ZSCALER']
 zs_hostname = str(zs_config['hostname'])
-zs_url_category = "CrowdStrike"
+DEFAULT_CATEGORY_NAME = "CrowdStrike"
+
+
+def _category_name(section):
+    """Read the optional [ZSCALER] category_name; blank means the default."""
+    raw = section.get('category_name')
+    return raw.strip() if raw and raw.strip() else DEFAULT_CATEGORY_NAME
+
+
+# [ZSCALER] category_name (default CrowdStrike): the custom URL category the bridge
+# keeps. A changed name means a new category; the old one is left as it is.
+zs_url_category = _category_name(zs_config)
 # The URL the category is created with. It stays in the category and is never
 # part of the content that a run removes.
 SEED_URL = run_state.SEED_URL
@@ -95,6 +106,10 @@ INVALID_URLS_RE = re.compile(r"^Invalid urls \[(.*)\]$", re.DOTALL)
 # outcome is unknown (timeout, 5xx, a 2xx without a JSON body). A run that fails
 # can then tell whether it may have left changes pending (see intelbridge).
 writes_maybe_applied = 0
+# True while a run must not change anything in ZIA (--dry-run, --preflight): _send
+# then refuses every request but reads (GETs and URL lookups) before it is sent.
+# Signing in and out (auth.py) still work.
+READ_ONLY = False
 QUOTA_FULL_RE = re.compile(r"url limit of (\d+)\. With the addition of (\d+) new urls, "
                            r"the url count would become (\d+)")
 
@@ -121,6 +136,67 @@ def _send_write(method, url, headers, token, idempotent=True, **kwargs):
 def _path(url):
     """The path of a request URL, for log messages."""
     return urlsplit(url).path
+
+
+def _refuse_writes_if_read_only(method, url):
+    """Raise, before anything is sent, for a request that isn't a read while READ_ONLY is set."""
+    if READ_ONLY and method != "GET" and not (method == "POST" and _path(url).endswith("/urlLookup")):
+        raise RuntimeError(f"[Zscaler API] Not sending {method} {_path(url)}: this run must not change "
+                           f"anything in ZIA.")
+
+
+def _send_once(method, path, token, **kwargs):
+    """One ZIA request for --preflight, sent once: no retries, and no new session on a 401.
+
+    A check that the admin may not make must not open more sessions: each one
+    left behind expires, and its expiry can activate pending changes.
+    returns: the response
+    """
+    url = f"{zs_hostname}/api/v1{path}"
+    _refuse_writes_if_read_only(method, url)
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'User-Agent': 'Zscaler-FalconX-Intel-Bridge-v2', 'cookie': "JSESSIONID=" + str(token)}
+    return requests.request(method, url, headers=headers, allow_redirects=False,
+                            timeout=http_settings.timeout, **kwargs)
+
+
+def check_lookup(token):
+    """For --preflight: the HTTP status /urlLookup answers for one URL (the seed)."""
+    return _send_once("POST", "/urlLookup", token, data=json.dumps([SEED_URL])).status_code
+
+
+def read_admin_role(token, login_name):
+    """For --preflight: this admin's role, where the admin may read administrator management.
+
+    The admin is found in GET /adminUsers by its login name (matched here, so the
+    name isn't sent in a query string), and its role in GET /adminRoles/lite.
+    On the tenant tested, /adminRoles/lite returned each role's id and name but
+    no permission fields, so preflight reports the role as not checked (SKIP).
+
+    returns: (the role's fields, with the admin's own isAuditor as 'adminIsAuditor', None)
+             or (None, why the role couldn't be read)
+    """
+    users = _send_once("GET", "/adminUsers?includeAuditorUsers=true&includeAdminUsers=true&pageSize=1000", token)
+    if users.status_code != 200:
+        return None, f"GET /adminUsers answered HTTP {users.status_code}"
+    try:
+        me = [u for u in users.json() or [] if isinstance(u, dict)
+              and str(u.get('loginName', '')).lower() == login_name.lower()]
+    except (ValueError, TypeError):
+        return None, "GET /adminUsers answered with something other than a list"
+    if not me or not isinstance(me[0].get('role'), dict):
+        return None, "this admin, or its role, isn't in the GET /adminUsers reply"
+    roles = _send_once("GET", "/adminRoles/lite", token)
+    if roles.status_code != 200:
+        return None, f"GET /adminRoles/lite answered HTTP {roles.status_code}"
+    try:
+        role = next((r for r in roles.json() or [] if isinstance(r, dict) and r.get('id') == me[0]['role'].get('id')),
+                    None)
+    except (ValueError, TypeError):
+        return None, "GET /adminRoles/lite answered with something other than a list"
+    if role is None:
+        return None, "this admin's role isn't in the GET /adminRoles/lite reply"
+    return {**role, 'adminIsAuditor': me[0].get('isAuditor')}, None
 
 
 def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
@@ -154,6 +230,7 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
         RuntimeError: When fresh sessions keep being refused or a rate limit
             does not clear.
     """
+    _refuse_writes_if_read_only(method, url)
     failures = 0
     conflicts = 0
     auth_retries = 0
@@ -265,6 +342,19 @@ def validate_category(token, create=True):
         return create_catagory(token) if create else (None, token)
     category_id = match[0]['id']
     content, token = read_category(token, category_id)
+    if zs_url_category != DEFAULT_CATEGORY_NAME and not content['has_seed']:
+        # The bridge replaces a category's URLs with the feed: pointed at a category
+        # made for something else (even an empty one: its rules would apply to the
+        # feed), its first trusted pull would remove every entry. Categories the
+        # bridge creates hold the seed URL, and it never removes it. (Under the
+        # default name, older versions' categories, which can have lost the seed,
+        # are adopted.)
+        raise RuntimeError(f"config.ini [ZSCALER] category_name = {zs_url_category}: that category exists "
+                           f"and the bridge didn't create it (it doesn't hold the seed URL {SEED_URL}, which "
+                           f"every category the bridge creates holds). The bridge replaces a category's URLs "
+                           f"with the Falcon feed, so it won't use one made for something else: choose a name "
+                           f"no other category has. If the category is meant for the bridge, add {SEED_URL} "
+                           f"to it in the ZIA Admin Portal.")
     logging.info(f"Validated URL category {zs_url_category}")
     return {'id': category_id, 'content': content}, token
 

@@ -417,7 +417,9 @@ def test_a_second_run_does_not_start_while_one_holds_the_lock(monkeypatch, caplo
         monkeypatch.setattr(ib, "chron", 1)
         with pytest.raises(SystemExit) as exit_info:
             ib.IntelBridge().etl_loop(None, "live", False, 1)
-        assert exit_info.value.code == 1
+        # EX_TEMPFAIL, not 1: an hourly cron job whose first run is still going
+        # must not report a failure.
+        assert exit_info.value.code == 75
         assert "Another Intel Bridge run is in progress" in caplog.text
     finally:
         held.release()
