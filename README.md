@@ -65,10 +65,11 @@ retry_backoff=Seconds before the first retry; the wait doubles on each retry (De
 
 The `[HTTP]` section is optional: if it, or any value in it, is missing, the defaults above are used, so existing config files keep working. Invalid values (for example a negative timeout) stop the Intel Bridge at startup with a message naming the setting. With the defaults, a request that keeps failing is retried after 30, 60, 120, 240 and 480 seconds before the run stops with an error.
 # Running the Integration
-With Python 3.10+ installed:
+With Python 3.10+ installed, from the directory that holds `config.ini`:
 ```bash
 python3 intelbridge
 ```
+Before the first run, `--preflight` checks that the credentials and permissions work, and `--dry-run` shows what the run would change. Neither writes to ZIA or activates anything. Run them as the user the bridge runs as (for example `sudo -u intelbridge python3 intelbridge --preflight`): whichever runs first creates `logs/` and `state/`, readable only by its own user.
 
 ## Preflight
 ```bash
@@ -103,17 +104,18 @@ A dry run takes the lock like a real run (status 75 if another run holds it) and
 
 It signs in to ZIA like a real run, so what follows about a dedicated admin applies to it too. At the end it reads `/status` again. If changes became pending while it ran (someone started editing during the lookups), it reports that a real run would stop before its first write, exits with status 1 and doesn't log out, since a logout would activate those changes. If nothing is pending, it logs out. If changes were pending when it started, it never logs out and leaves its session to expire, as a run that stops does.
 
-## Where to run it
+## Working directory and `state/`
 Run it from the directory that holds `config.ini` (under cron, `cd` there first): `logs/` and `state/` are found relative to it. `state/` must be writable and must persist between runs (in a container, put it on a volume). It is readable only by the user running the bridge and holds:
 - `lookup_cache.json`: recent URL lookup results.
 - `last_run.json`: the number of distinct indicators in the last trusted Falcon pull and the `limit` it was pulled with, and, while Falcon returns a much smaller feed, since when.
 - `run_state.json`: present only while a run has changes that aren't activated yet, with a few of the URLs it was about to add and remove. A run that fails part way activates what it has changed so far, so this file outlives a run only when that activation fails too, or when the run is killed.
-- `lock`: held from signing in to activating, so two runs started from the same directory can't overlap. It is not held while looping mode waits between cycles. It needs `fcntl` (Linux, macOS) and a filesystem that supports it; otherwise a warning is logged and runs aren't locked.
+- `lock`: held from signing in to activating, so two runs started from the same directory can't overlap. It is not held while looping mode waits between cycles. It needs `fcntl` (Linux, macOS) and a filesystem that supports it; otherwise a warning is logged and runs aren't locked. On a network filesystem the lock may hold only among processes on one host (NFS mounted with `nolock`, for example, locks locally without an error), so never run the bridge from two hosts against one category.
 
 Deleting `lookup_cache.json` or `last_run.json` is safe; the next run looks indicators up again, or compares what the category would hold with what it holds now. Don't delete `run_state.json` while ZIA shows pending changes: it's how the next run recognizes them as the bridge's own (it checks that some of the writes it describes show in the category), so it can activate them. It is trusted for 2 days; after that, pending changes are treated as someone else's.
 
 **Use a dedicated ZIA admin for the bridge.** Activating pushes live at least all of that admin's pending changes. In tests, ending one of the admin's sessions also activated the admin's other live sessions' pending changes; this was seen for logout, and apparently for expiry too. Only one admin was tested, so whether activation, or the bridge's check for pending changes, covers other admins is unknown. If people use the bridge's admin account in the portal, their unfinished edits can go live together with the bridge's changes. The bridge stops when it sees pending changes it didn't make (`activate_pending_changes`), but its own session still ends, so this check can't fully protect them. Nor can it tell its leftovers apart from changes made on top of them: if an admin activates a stopped run's changes and starts other edits before the bridge runs again, the next run activates those edits too.
 
+## Exit status
 With `disable_loop=1`, the process exits with status 0 after a clean run and with status 1 when:
 - the run was degraded:
   - indicators from Falcon are not in the category because the URL quota is full (the newest that fit are);
@@ -128,7 +130,56 @@ It exits with status 75 (`EX_TEMPFAIL`) without signing in anywhere when another
 
 Stale indicators that ZIA refuses to remove are logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
 
-Don't use a supervisor that restarts the bridge at once after a failure (systemd `Restart=`, a container restart policy): the failed run's session is still open, and when it expires ZIA activates the new run's unfinished changes. Schedule runs with cron, or use looping mode.
+`--preflight` and `--dry-run` have exit statuses of their own; see above.
+
+## Deploying
+**Don't restart a failed run at once.** When a run fails, its ZIA session stays open until the tenant's API session timeout ends it (`apiSessionTimeout` in ZIA's advanced settings; 300 seconds of inactivity on the tenant tested). When it expires, ZIA activates the pending changes of the admin's other live sessions. A run started in the meantime would have its half-made changes activated mid-run. Every step of a run is safe to activate, so this costs no coverage, but it is an activation at a moment nobody chose. So don't let a supervisor restart the bridge right after a failure (systemd `Restart=` without a long `RestartSec=`, a container restart policy). Schedule single runs instead, or use looping mode, which waits an hour after a failed cycle. A schedule makes this unlikely, not impossible: a run that fails within the session timeout before the next scheduled start still leaves its session open into that run.
+
+**cron.** Set `[CHRON] disable_loop=1`, `cd` to the directory that holds `config.ini` (`logs/` and `state/` are found relative to it), and treat exit status 75 as success: it means the previous run is still going, which a long first run can be. For example, every hour:
+```
+0 * * * * cd /opt/intel-bridge && /usr/bin/python3 intelbridge >/dev/null 2>&1; s=$?; [ $s -eq 0 ] || [ $s -eq 75 ] || echo "Intel Bridge exited with status $s; see /opt/intel-bridge/logs/"
+```
+cron mails what a job prints, so this mails only when a run fails, stops or is degraded. The run's own log is in `logs/`, so its console output is discarded.
+
+**systemd.** Use a timer that starts a one-shot service, again with `disable_loop=1`:
+```ini
+# /etc/systemd/system/intel-bridge.service
+[Unit]
+Description=CrowdStrike Falcon to ZIA Intel Bridge (one run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=intelbridge
+WorkingDirectory=/opt/intel-bridge
+ExecStart=/usr/bin/python3 intelbridge
+# Another run in this directory (a manual run, a dry run, a preflight) holds the lock: not a failure.
+SuccessExitStatus=75
+# No Restart=: a failed run's session can activate the next run's changes.
+```
+```ini
+# /etc/systemd/system/intel-bridge.timer
+[Unit]
+Description=Run the Intel Bridge every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+Enable it with `systemctl enable --now intel-bridge.timer`. systemd never runs a second instance of the service: if the timer fires while a run is still going, nothing new starts. A `Type=oneshot` service has no start timeout by default, which a long first run needs. If you run looping mode as a long-running service instead, set `Restart=on-failure` only together with a `RestartSec=` well above the API session timeout (for example `RestartSec=15min`).
+
+**Docker.** The bridge finds `config.ini`, `logs/` and `state/` in its working directory, so set the image's `WORKDIR` to the directory that holds `intelbridge/`, and mount into it:
+- `config.ini`, read-only;
+- `state/` on a named volume or a host directory, so that it persists between containers: it holds the trust guard's baseline, the record that lets a run recognize a stopped run's changes, and the lock;
+- `logs/`, writable, if you want the logs outside the container. The bridge creates `logs/data_log/` and `logs/rejected_log/` if they're missing.
+
+Run the container as a user that can write to `state/` and `logs/`. Run it with `--rm` and no restart policy, started by cron or a systemd timer on the host (`docker run` passes the exit status through). In looping mode the process doesn't exit after a failed cycle (it waits an hour), so a restart policy only acts at boot and after a crash; `--restart=unless-stopped` brings the container back after a reboot, but also restarts it at once after a crash, so single runs from the host's scheduler are the safer choice. Containers on one host that share one `state/` volume can't overlap, because the lock is there; containers with separate `state/` directories, or on different hosts, aren't locked against each other, so never point two of them at the same category.
+
+**Where the log goes.** Besides `logs/`, the bridge writes its log to standard error. Under systemd that goes to the journal and under Docker to `docker logs`, which other users may be able to read (on many systems, members of the `adm` or `systemd-journal` groups), and error messages there can include indicators. If that matters, add `StandardError=null` to the service, or run the container with `--log-driver none`; the log in `logs/` is complete without it.
 
 # How a run works
 
