@@ -75,6 +75,14 @@ def no_sleep(monkeypatch):
     return slept
 
 
+@pytest.fixture(autouse=True)
+def fresh_state():
+    """Every test starts with an empty state/ directory (no lookup cache, no run state)."""
+    shutil.rmtree(_workdir / "state", ignore_errors=True)
+    yield
+    shutil.rmtree(_workdir / "state", ignore_errors=True)
+
+
 @pytest.fixture
 def workdir():
     """The directory holding the test config.ini and logs/."""

@@ -86,6 +86,19 @@ def _setting(section: Mapping[str, str], key: str, default: _T,
     return value
 
 
+def config_flag(section: Mapping[str, str], key: str, default: bool, name: str) -> bool:
+    """An optional true/false setting; blank means the default, a bad value names the key."""
+    raw = section.get(key)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "yes", "true", "on"):
+        return True
+    if value in ("0", "no", "false", "off"):
+        return False
+    raise ValueError(f"config.ini [{name}] {key} must be true or false; got {raw!r}")
+
+
 def load_http_settings(config: configparser.ConfigParser) -> HttpSettings:
     """Build HttpSettings from config.ini, using defaults for anything unset.
 
