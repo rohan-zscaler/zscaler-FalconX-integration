@@ -50,12 +50,20 @@ class Tenant:
         self.pending = pending
 
         def put(request):
-            action = "REMOVE" if "REMOVE_FROM_LIST" in request.url else "ADD"
+            action = ("REMOVE" if "REMOVE_FROM_LIST" in request.url else
+                      "ADD" if "ADD_TO_LIST" in request.url else "REPLACE")
             self.events.append((action, request.headers.get("cookie")))
             if action == "REMOVE":
                 self.removed_ever |= set(json.loads(request.body)["urls"])
-            early = before_put(request) if before_put else None
-            result = early or fake(request)
+            before = set(fake.stored)
+            try:
+                early = before_put(request) if before_put else None
+                result = early or fake(request)
+            finally:
+                # Whatever took them out, also when the reply is lost (the hook raises).
+                self.removed_ever |= before - fake.stored
+                if fake.stored != before:
+                    self.pending = True
             if result[0] == 200:
                 self.pending = True
             return result
@@ -80,7 +88,7 @@ class Tenant:
             return 200, {}, json.dumps({"status": "ACTIVE"})
 
         def read(request):
-            return 200, {}, json.dumps({"id": "CUSTOM_01", "urls": sorted(fake.stored)})
+            return 200, {}, json.dumps(fake.category())
 
         def logout(request):
             self.events.append(("LOGOUT", request.headers.get("cookie")))
@@ -100,6 +108,10 @@ class Tenant:
 
     def actions(self):
         return [e[0] for e in self.events if e[0] not in ("LOOKUP", "LOGOUT")]
+
+    def removals(self):
+        """The writes that can remove URLs: REMOVE_FROM_LIST, and full replaces."""
+        return [a for a in self.actions() if a in ("REMOVE", "REPLACE")]
 
 
 def run(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), before_put=None, has_seed=True,
@@ -158,7 +170,7 @@ def test_untrustworthy_pulls_never_remove(monkeypatch, feed, complete, reason, c
     current = urls(1000, "old")
     feed = {"empty": [], "small": urls(100, "new"), "same": current[:900] + urls(100, "new")}[feed]
     tenant, code = run(monkeypatch, current, feed, complete=complete)
-    assert "REMOVE" not in tenant.actions()
+    assert not tenant.removals()
     assert tenant.live >= set(current)
     assert code == 1 and reason in caplog.text
 
@@ -343,7 +355,7 @@ def test_an_untrusted_pull_retires_nothing_to_make_room(monkeypatch):
     fake = FakeZia(stored=set(current) | {zs.SEED_URL}, quota=2001)   # full
     feed = urls(300, "new") + current                  # would retire 300 if trusted
     tenant, code = run(monkeypatch, current, feed, fake=fake, complete=False)
-    assert "REMOVE" not in tenant.actions() and set(current) <= tenant.live
+    assert not tenant.removals() and set(current) <= tenant.live
     assert code == 1
 
 
@@ -494,7 +506,7 @@ def test_unisolated_adds_before_removal_keep_the_stale_indicators(monkeypatch):
     new = urls(4990, "new") + [f"e{i}.example.com/a&#x26;b" for i in range(10)]
     monkeypatch.setattr(ib, "prepare_indicators", lambda indicators: (new, 0))
     tenant, code = run(monkeypatch, current, [])
-    assert "ADD" in tenant.actions() and "REMOVE" not in tenant.actions()
+    assert "ADD" in tenant.actions() and not tenant.removals()
     assert tenant.live >= set(current) and code == 1
 
 
@@ -520,4 +532,4 @@ def test_a_complete_pull_records_its_size_for_the_next_run(monkeypatch):
     assert run_state.pull_baseline(2500) == 1000
     # Next run: a far smaller pull is held back even though the category is small.
     tenant, code = run(monkeypatch, urls(10, "old"), urls(300, "other"))
-    assert "REMOVE" not in tenant.actions() and code == 1
+    assert not tenant.removals() and code == 1

@@ -128,7 +128,7 @@ With `disable_loop=1`, the process exits with status 0 after a clean run and wit
 
 It exits with status 75 (`EX_TEMPFAIL`) without signing in anywhere when another run holds `state/lock`. That run is doing the work, so a scheduler that starts runs more often than one takes (hourly cron while a long first run is still going) should treat 75 as success.
 
-Stale indicators that ZIA refuses to remove are logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
+Stale entries that ZIA refuses to remove, and that a full replace of the category's list couldn't take out either (see step 8 below), stay in the category; they're logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
 
 `--preflight` and `--dry-run` have exit statuses of their own; see above.
 
@@ -205,7 +205,12 @@ Run the container as a user that can write to `state/` and `logs/`. Run it with 
 6. **Add the new indicators that fit in the free URL quota**, newest first.
 7. **Remove the stale indicators**, but only if the pull is trustworthy: complete, not empty, and at least half the size of the last trusted pull (scaled down if `limit` was lowered). Before any pull is recorded, what the category would hold for the feed after this run must be at least half of what it holds now. Otherwise they're kept and the run is marked degraded. A much smaller feed is accepted as the feed's new size after three such pulls over at least 24 hours; an empty pull never is.
 8. **Add the remaining new indicators** into the room the removals freed. If the quota is full, the category keeps the newest indicators that fit, kept and new alike: older kept ones are retired and older new ones left out, so a feed larger than the quota settles instead of changing every run. Room that ZIA's refusals leave unused goes back to the retired ones.
-9. **Check** that a removal took nothing that should stay: the category is read back, and anything missing is added again.
+
+   **Entries ZIA refuses to remove.** ZIA validates a removal like an addition, so entries that older versions stored in forms ZIA now refuses (HTML entities such as `&amp;`, backslashes, schemes such as `http://`) can't be removed one by one. When the removal refuses stale entries, the bridge takes them out with one full replace instead: it reads the category and sends it back unchanged except that those entries are taken out of its URL list. Every other field, the seed URL and every kept and new indicator stay. This happens only after a trusted pull, only for stale entries, never while removed indicators are being added back, and only for categories that hold at most 10,000 URLs afterwards, since the whole list goes in one request (10,000 URLs is the largest single request seen accepted live, in about 30 seconds). A larger category keeps those entries, with a warning, as before.
+
+The read and the replace are each sent once: no retries and no new session. Sent again after a wait, the replace would undo whatever was written to the category meanwhile. If either fails, the entries stay until a later run. An edit to the category by another session in the moment between the read and the replace is lost, so don't edit the bridge's category by hand while it runs. After a replace, the read-back in step 9 also compares the category's other fields (description, keywords, IP ranges, URLs that keep their parent category, and so on) with what was read before it, and a difference makes the run degraded. If the replace's reply is lost, what it took is counted from that read-back. Tested live on throwaway categories up to the cap: at 10,000 URLs the replace took 23 seconds, removed exactly the entries it was given, and left the seed, every other URL and the category's other fields as they were. *Not verified:* removing real leftover entries this way, since ZIA no longer accepts those forms, so none could be created to test with; and anything above 10,000 URLs.
+
+9. **Check** that a removal took nothing that should stay: the category is read back, and anything missing is added again (the seed URL too, after a full replace).
 10. **Activate**, if anything changed.
 
 Adding before removing means that when the first run after an upgrade rewrites existing entries into the canonical form, their threats stay covered even if the run stops partway, provided ZIA matches the canonical form as it did the old one (see "Not verified" below). The exception is when the URL quota has no room to spare; then additions have to wait for removals.
@@ -233,6 +238,7 @@ Adding before removing means that when the first run after an upgrade rewrites e
 
 **Upgrade notes**
 
+- **Leftover entries in refused forms.** Entries that older versions stored in forms ZIA now refuses can't be removed one by one, so until now they stayed, with a warning on every run. The first trusted run now tries to remove them with one full replace of the category's list, if the category holds at most 10,000 URLs; if that fails, they stay, as before.
 - **First run migrates the category.** It rewrites existing entries in the canonical form:
   - lower case;
   - `host/` becomes `host`;

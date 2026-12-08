@@ -29,8 +29,8 @@ import indicators.indicators as ind
 from indicators.indicators import get_indicators, prepare_indicators #, write_data
 import zscaler.zscaler as zia
 from zscaler.zscaler import (SEED_URL, check_lookup, empty_counts, get_remaining_quota, get_status,
-                             look_up_indicators, push_indicators, read_admin_role, read_category, save_changes,
-                             validate_category)
+                             look_up_indicators, push_indicators, read_admin_role, read_category, replace_without,
+                             save_changes, validate_category)
 from zscaler.sync import SMALLER_PULL_ACCEPTED_AFTER_SECONDS, newest_that_fit, plan_sync
 from zscaler import run_state
 import util.util as utils
@@ -139,8 +139,13 @@ class IntelBridge():
           removed URLs are added back, retired feed URLs first.
         - Room retired for new URLs that ZIA then refused goes back to the newest
           retired URLs.
+        - Stale URLs that the removal refused are taken out with one full-replace
+          PUT (zscaler.replace_without), unless removed URLs are being added back.
+          It runs before retired URLs are returned to room, so it can't take them.
         - After a removal the category is read back, and any kept or added URL
-          that is missing is added again.
+          that is missing is added again (and the seed, after a replace). After a
+          replace, the category's other fields are compared with what was read
+          before it, and the URLs it took are counted from what was read back.
         Activation happens when anything changed.
 
         token - Zscaler API Auth token
@@ -194,7 +199,7 @@ class IntelBridge():
                          + (f" and retiring the {len(plan.evicted)} oldest to make room" if plan.evicted else "")
                          + ".")
             removed = push(plan.stale + plan.evicted, remove=True)
-            removed['readded'] = removed['refilled'] = 0
+            removed['readded'] = removed['refilled'] = removed['replaced'] = 0
             if seed_missing:
                 seed_missing = not push([SEED_URL])['pushed']
         if seed_missing:
@@ -202,6 +207,25 @@ class IntelBridge():
         # What the removal made room for, and anything the quota skipped before it.
         rest_counts = add(to_add[len(first):] + first_counts['skipped_urls'])
         added['quota_skipped'] = rest_counts['quota_skipped']
+        replaced, before, refused, taken = False, None, [], []
+        if removed is not None and not rest_counts['unisolated']:
+            # REMOVE validates like ADD: entries in forms ZIA now refuses can only go
+            # by replacing the list. Only stale ones: a refused retired URL is in the feed.
+            stale = set(plan.stale)
+            refused = [u for u in removed['rejected_urls'] if u in stale]
+            if refused:
+                writes_before = zia.writes_maybe_applied
+                try:
+                    result = replace_without(token, category_id, refused)     # never signs in again
+                except Exception as err:
+                    result = {'taken': [], 'why': f"{type(err).__name__}: {err}", 'before': None}
+                # Applied, or perhaps applied with its reply lost: activate it, and check the category.
+                replaced = zia.writes_maybe_applied != writes_before
+                changed = changed or replaced
+                before, taken = result['before'], result['taken']
+                if result['why']:
+                    logging.warning(f"[Zscaler API] Could not replace the category's URL list to remove the "
+                                    f"stale entries ZIA refused to remove: {result['why']}.")
         if removed and removed['pushed']:
             if rest_counts['unisolated']:
                 logging.error("[Zscaler API] Some new indicators were set aside whole after removing stale "
@@ -215,17 +239,30 @@ class IntelBridge():
                              f"{len(back)} of the retired indicators to the room they leave.")
                 removed['refilled'] = push(back)['pushed']
                 removed['readded'] += removed['refilled']
+        if (removed and removed['pushed']) or replaced:
             # Check, before activating, that the removal took nothing the category should keep.
             try:
-                current, token = read_category(token, category_id)
+                if replaced and before is not None:
+                    whole, token = zia.read_category_object(token, category_id)
+                    current = zia.category_content(whole)
+                    lost = zia.fields_changed(before, whole)
+                    if lost:
+                        logging.error(f"[Zscaler API] After the full replace, these fields of the category differ "
+                                      f"from what was read just before it: {', '.join(lost)}. The replace may have "
+                                      f"changed them, or another session edited the category meanwhile; check them "
+                                      f"in the ZIA Admin Portal.")
+                        degraded.append(f"the category's other fields differ after the full replace: {', '.join(lost)}")
+                else:
+                    current, token = read_category(token, category_id)
             except Exception as err:
                 logging.error(f"[Zscaler API] Could not read the category back after the removal ({err}); "
                               f"activating without that check.")
                 degraded.append("the category could not be checked after the removal")
                 current = None
-            present = set(current['urls']) if current else set()
+            present = (set(current['urls']) | ({SEED_URL} if current['has_seed'] else set())) if current else set()
             not_added = set(added['rejected_urls']) | set(rest_counts['skipped_urls'])
-            expected = [u for u in plan.keep if u not in set(plan.evicted)] + \
+            expected = ([SEED_URL] if replaced else []) + \
+                       [u for u in plan.keep if u not in set(plan.evicted)] + \
                        [u for u in to_add if u not in not_added]
             missing = [u for u in expected if u not in present] if current else []
             if missing:
@@ -233,6 +270,16 @@ class IntelBridge():
                               f"the removal; adding them again before activating.")
                 push(missing)
                 degraded.append(f"{len(missing)} indicators were missing after the removal and were added again")
+            if replaced and current:
+                # What the replace took, as the category shows it: its reply may have been lost.
+                taken = [u for u in refused if u not in present]
+        if taken:
+            logging.info(f"[Zscaler API] Removed {len(taken)} stale entries that ZIA refused to remove, by "
+                         f"replacing the category's URL list.")
+            write_rejected("removed by replacing the category's URL list (REMOVE_FROM_LIST refused them)", taken)
+            removed['replaced'] = len(taken)
+            removed['pushed'] += len(taken)
+            removed['rejected'] -= len(taken)
         if added['unisolated']:
             degraded.append(f"{added['unisolated']} indicators set aside without finding the offending URL")
         if added['quota_skipped']:
@@ -471,6 +518,7 @@ class IntelBridge():
         total_delta = convert(end - self.start_time)
         n_removed = removed['pushed'] if removed else 0
         readded = removed['readded'] if removed else 0
+        n_replaced = removed['replaced'] if removed else 0
         retired = f", {len(plan.evicted)} oldest retired to make room" if plan.evicted else ""
         in_chunks = f" ({added['unisolated']} set aside in whole chunks)" if added['unisolated'] else ""
         logging.info(f"Finished loop {loop}! Time elapsed: {loop_delta};\n"
@@ -483,6 +531,7 @@ class IntelBridge():
                      f"Indicators skipped, URL quota full: {len(over_budget) + added['quota_skipped']};\n"
                      f"Removed: {n_removed} of {len(plan.stale) + len(plan.evicted)} "
                      f"({len(plan.stale)} stale{retired})"
+                     f"{f'; {n_replaced} by replacing the category' + chr(39) + 's URL list' if n_replaced else ''}"
                      f"{f'; {readded} added back' if readded else ''};\n")
         for reason in degraded:
             logging.warning(f"Degraded run: {reason}. See logs/rejected_log/.")

@@ -101,6 +101,13 @@ MAX_UNNAMED_REJECTIONS = 400
 MAX_WAF_REJECTIONS = 2 * (math.ceil(math.log2(PUT_CHUNK_SIZE)) + 1)
 # ZIA allows about one urlCategories write per second per admin.
 PUT_INTERVAL_SECONDS = 1
+# The largest category replace_without() replaces (URLs it holds afterwards). A
+# full replace sends the whole list in one PUT, which can't be split up and is
+# sent once. This one was tested live at the cap: replace_without() on a
+# 10,002-URL category took 22.7 s (the default read timeout is 120 s), and ZIA
+# kept every other field (scripts/probe_replace.py). Above it, refused stale
+# entries stay, as before.
+MAX_REPLACE_URLS = 10000
 INVALID_URLS_RE = re.compile(r"^Invalid urls \[(.*)\]$", re.DOTALL)
 # Writes in this process that ZIA may have applied: accepted ones, and ones whose
 # outcome is unknown (timeout, 5xx, a 2xx without a JSON body). A run that fails
@@ -145,19 +152,30 @@ def _refuse_writes_if_read_only(method, url):
                            f"anything in ZIA.")
 
 
-def _send_once(method, path, token, **kwargs):
-    """One ZIA request for --preflight, sent once: no retries, and no new session on a 401.
+def _send_once(method, path, token, write=False, **kwargs):
+    """One ZIA request, sent once: no retries, and no new session on a 401.
 
-    A check that the admin may not make must not open more sessions: each one
-    left behind expires, and its expiry can activate pending changes.
+    For --preflight's checks, and the full replace (replace_without). A check
+    that the admin may not make must not open more sessions: each one left behind
+    expires, and its expiry can activate pending changes.
+    write - True for a request that changes the configuration: an attempt that may
+            have applied (a 2xx, a 5xx, no reply) is counted in writes_maybe_applied
     returns: the response
     """
     url = f"{zs_hostname}/api/v1{path}"
     _refuse_writes_if_read_only(method, url)
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
                'User-Agent': 'Zscaler-FalconX-Intel-Bridge-v2', 'cookie': "JSESSIONID=" + str(token)}
-    return requests.request(method, url, headers=headers, allow_redirects=False,
-                            timeout=http_settings.timeout, **kwargs)
+    try:
+        response = requests.request(method, url, headers=headers, allow_redirects=False,
+                                    timeout=http_settings.timeout, **kwargs)
+    except TRANSIENT_ERRORS:
+        if write:
+            _note_write()
+        raise
+    if write and (200 <= response.status_code < 300 or response.status_code >= 500):
+        _note_write()
+    return response
 
 
 def check_lookup(token):
@@ -305,7 +323,7 @@ def refresh_token():
     """
     return zs_auth()
 
-def _category_content(c):
+def category_content(c):
     """The parts of a category object that the sync uses."""
     urls = c.get('urls') or []
     return {'urls': _without_seed(urls), 'dbCategorizedUrls': c.get('dbCategorizedUrls') or [],
@@ -371,7 +389,113 @@ def read_category(token, category_id):
         logging.info(f"[Zscaler API] URL Category read error: {err}")
         log_http_error(response)
         raise
-    return _category_content(response.json()), token
+    return category_content(response.json()), token
+
+
+# Fields of a category that change with every write or count its URLs: not
+# compared after a full replace (fields_changed).
+VOLATILE_FIELDS = frozenset({'urls', 'lastUpdated', 'editedBy', 'customUrlsCount', 'urlsRetainingParentCategoryCount',
+                             'customIpRangesCount', 'ipRangesRetainingParentCategoryCount'})
+
+
+def read_category_object(token, category_id):
+    """The category as GET /urlCategories/{id} returns it, every field, and the current token."""
+    headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
+               'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
+               'cookie': "JSESSIONID=" + str(token)}
+    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/{category_id}", headers, token)
+    response.raise_for_status()
+    body = response.json()
+    if not isinstance(body, dict):
+        raise RuntimeError(f"[Zscaler API] GET /urlCategories/{category_id} answered without a category")
+    return body, token
+
+
+def fields_changed(before, after):
+    """The fields of `before` (a category as read before a full replace) that `after` doesn't have as they were.
+
+    Lists compare in any order. Empty fields of `before` aren't compared, since ZIA
+    may leave them out of a reply.
+    """
+    def norm(value):
+        return sorted(json.dumps(v, sort_keys=True) for v in value) if isinstance(value, list) else value
+    return sorted(k for k, v in before.items()
+                  if k not in VOLATILE_FIELDS and v not in (None, "", [], {}) and norm(after.get(k)) != norm(v))
+
+
+def replace_without(token, category_id, drop):
+    """Take `drop` out of the category with one PUT of its whole list, without an `action`.
+
+    For stale entries that REMOVE_FROM_LIST refuses: it validates them like an ADD,
+    so entries an older version stored in forms ZIA now refuses (HTML entities,
+    backslashes, schemes) can't be removed with it. A PUT without an action
+    replaces the category's URLs with the list it sends (scripts/FINDINGS.md,
+    probe_batch2). The body is the category as read just before, every field as it
+    is, with only the URLs in `drop` taken out of `urls`. Nothing is sent if the
+    seed URL is missing, or if the list would hold more than MAX_REPLACE_URLS.
+
+    The GET and the PUT are each sent once (_send_once): no retries and no new
+    session. The body is a snapshot: sent again after a wait (429, 409, 5xx) it
+    would undo whatever was written to the category meanwhile, since concurrent
+    writers were seen to get no conflict. Whatever fails leaves the entries for a
+    later run. An edit that lands between the GET and the PUT is still lost.
+
+    token - Zscaler API Auth token (not renewed here)
+    category_id - the category's ID
+    drop - URLs to take out (the seed URL never is)
+    returns: {'taken': the URLs the reply shows gone, 'why': why fewer or none were
+              taken (None if all were), 'before': the category as read, once the PUT is sent}
+    """
+    result = {'taken': [], 'why': None, 'before': None}
+    path = f"/urlCategories/{category_id}"
+    try:
+        response = _send_once("GET", path, token)
+        category = response.json() if response.status_code == 200 else None
+    except (requests.exceptions.RequestException, ValueError) as err:
+        result['why'] = f"reading the category failed ({type(err).__name__}: {err})"
+        return result
+    if not isinstance(category, dict):
+        result['why'] = f"reading the category answered HTTP {response.status_code} without a category"
+        return result
+    current = category.get('urls') or []
+    gone = set(drop) - {SEED_URL}
+    removing = [u for u in current if u in gone]
+    if not removing:
+        return result
+    if SEED_URL not in current:
+        result['why'] = "the category's seed URL is missing"
+        return result
+    keep = [u for u in current if u not in gone]
+    if len(keep) > MAX_REPLACE_URLS:
+        result['why'] = (f"the category holds {len(keep)} URLs without them, more than the {MAX_REPLACE_URLS} a "
+                         f"full replace is used for")
+        return result
+    logging.info(f"[Zscaler API] Replacing the category's list of {len(current)} URLs with the same list "
+                 f"without {len(removing)} stale entries that ZIA refused to remove.")
+    result['before'] = category
+    try:
+        response = _send_once("PUT", path, token, write=True, data=json.dumps({**category, 'urls': keep}))
+    except requests.exceptions.RequestException as err:
+        result['why'] = f"the replace got no reply ({type(err).__name__}: {err})"
+        return result
+    finally:
+        time.sleep(PUT_INTERVAL_SECONDS)
+    if not 200 <= response.status_code < 300:
+        log_http_error(response)
+        result['why'] = f"ZIA answered HTTP {response.status_code} {_error_message(response)[:200]}"
+        return result
+    try:
+        echo = response.json()
+    except ValueError:
+        echo = None
+    if not isinstance(echo, dict) or not isinstance(echo.get('urls'), list):
+        result['why'] = f"ZIA answered HTTP {response.status_code} without the category's URL list"
+        return result
+    still = set(echo['urls']) & set(removing)
+    result['taken'] = [u for u in removing if u not in still]
+    if still:
+        result['why'] = f"{len(still)} of them were still in the category afterwards"
+    return result
 
 
 def get_status(token):
@@ -444,7 +568,7 @@ def create_catagory(token):
         raise
     c = response.json()
     run_state.mark_started(c['id'], created=True)
-    return {'id': c['id'], 'content': {**_category_content(c), 'created': True}}, token
+    return {'id': c['id'], 'content': {**category_content(c), 'created': True}}, token
 
 def split_indicators(indicators):
     """Splits a large list of indicators into chunks of 100 for URL lookup

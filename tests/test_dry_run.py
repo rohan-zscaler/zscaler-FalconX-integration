@@ -122,7 +122,7 @@ def test_dry_runs_do_not_count_toward_accepting_a_smaller_feed(monkeypatch):
     record["smaller_last"] -= 1 * 3600
     run_state._write(run_state.LAST_RUN_FILE, record)
     tenant, code = run(monkeypatch, current, small)           # real small pull 2 of the 3 needed
-    assert "REMOVE" not in tenant.actions() and code == 1
+    assert not tenant.removals() and code == 1
 
 
 def test_a_dry_run_predicts_that_a_persisting_smaller_feed_is_accepted(monkeypatch, caplog, workdir):
