@@ -45,6 +45,7 @@ hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https:
 username=Your ZIA Username
 password=Your ZIA Password
 token=Your ZIA API token
+category_name=Optional. Name of the custom URL category the bridge keeps (Default CrowdStrike); see below before changing it
 lookup_interval=Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour)
 lookup_cache_days=Optional. Days to remember each URL lookup result (Default 7; 0 turns the cache off)
 skip_zscaler_flagged=Optional. true skips URLs that Zscaler already flags as malicious (Default true); false pushes every indicator and makes no lookups
@@ -59,6 +60,8 @@ read_timeout=Seconds allowed to wait for a response (Default 120)
 max_retries=Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon; 0 disables retrying (Default 5)
 retry_backoff=Seconds before the first retry; the wait doubles on each retry (Default 30)
 ```
+
+**`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, a `CrowdStrike` category left by an older version of the bridge is used as before.
 
 The `[HTTP]` section is optional: if it, or any value in it, is missing, the defaults above are used, so existing config files keep working. Invalid values (for example a negative timeout) stop the Intel Bridge at startup with a message naming the setting. With the defaults, a request that keeps failing is retried after 30, 60, 120, 240 and 480 seconds before the run stops with an error.
 # Running the Integration

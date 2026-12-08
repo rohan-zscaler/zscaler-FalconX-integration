@@ -21,7 +21,18 @@ config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 zs_config = config['ZSCALER']
 zs_hostname = str(zs_config['hostname'])
-zs_url_category = "CrowdStrike"
+DEFAULT_CATEGORY_NAME = "CrowdStrike"
+
+
+def _category_name(section):
+    """Read the optional [ZSCALER] category_name; blank means the default."""
+    raw = section.get('category_name')
+    return raw.strip() if raw and raw.strip() else DEFAULT_CATEGORY_NAME
+
+
+# [ZSCALER] category_name (default CrowdStrike): the custom URL category the bridge
+# keeps. A changed name means a new category; the old one is left as it is.
+zs_url_category = _category_name(zs_config)
 # The URL the category is created with. It stays in the category and is never
 # part of the content that a run removes.
 SEED_URL = run_state.SEED_URL
@@ -265,6 +276,19 @@ def validate_category(token, create=True):
         return create_catagory(token) if create else (None, token)
     category_id = match[0]['id']
     content, token = read_category(token, category_id)
+    if zs_url_category != DEFAULT_CATEGORY_NAME and not content['has_seed']:
+        # The bridge replaces a category's URLs with the feed: pointed at a category
+        # made for something else (even an empty one: its rules would apply to the
+        # feed), its first trusted pull would remove every entry. Categories the
+        # bridge creates hold the seed URL, and it never removes it. (Under the
+        # default name, older versions' categories, which can have lost the seed,
+        # are adopted.)
+        raise RuntimeError(f"config.ini [ZSCALER] category_name = {zs_url_category}: that category exists "
+                           f"and the bridge didn't create it (it doesn't hold the seed URL {SEED_URL}, which "
+                           f"every category the bridge creates holds). The bridge replaces a category's URLs "
+                           f"with the Falcon feed, so it won't use one made for something else: choose a name "
+                           f"no other category has. If the category is meant for the bridge, add {SEED_URL} "
+                           f"to it in the ZIA Admin Portal.")
     logging.info(f"Validated URL category {zs_url_category}")
     return {'id': category_id, 'content': content}, token
 
