@@ -92,7 +92,7 @@ def test_without_a_recorded_pull_the_guard_counts_what_the_category_will_hold(mo
     current = urls(500, "old")
     short = current[:150] + urls(200, "new")             # 350 candidates, 150 kept
     tenant, code = run(monkeypatch, current, short, flagged=set(urls(200, "new")[:150]))
-    assert "REMOVE" not in tenant.actions() and code == 1     # 150 + 50 = 200 < 250
+    assert not tenant.removals() and code == 1     # 150 + 50 = 200 < 250
     assert run_state.pull_baseline(2500) is None
 
 
@@ -112,7 +112,7 @@ def test_a_smaller_feed_needs_three_pulls_over_a_day(monkeypatch):
     record["smaller_since"] -= 25 * 3600                  # ...a day ago
     run_state._write(run_state.LAST_RUN_FILE, record)
     tenant, code = run(monkeypatch, current, small)       # only the 2nd small pull
-    assert "REMOVE" not in tenant.actions() and code == 1
+    assert not tenant.removals() and code == 1
     tenant, code = run(monkeypatch, current, small)       # the 3rd: accepted
     assert "REMOVE" in tenant.actions() and code == 0
 

@@ -325,7 +325,7 @@ def test_an_empty_pull_does_not_lower_the_baseline(monkeypatch):
     tenant, code = run(monkeypatch, current, [])             # empty: held back
     assert code == 1 and run_state.pull_baseline(ind.limit) == 1000
     tenant, code = run(monkeypatch, current, urls(1, "new"))
-    assert "REMOVE" not in tenant.actions() and code == 1
+    assert not tenant.removals() and code == 1
 
 
 def test_an_incomplete_pull_does_not_lower_the_baseline(monkeypatch):
@@ -340,7 +340,7 @@ def test_a_much_smaller_feed_is_accepted_only_after_it_persists(monkeypatch):
     run(monkeypatch, current, current)                       # trusted: 1,000
     for _ in range(2):                                       # within 24 hours: held back
         tenant, code = run(monkeypatch, current, small)
-        assert "REMOVE" not in tenant.actions() and code == 1
+        assert not tenant.removals() and code == 1
     record = json.loads(run_state.LAST_RUN_FILE.read_text())
     record["smaller_since"] -= 24 * 3600
     run_state._write(run_state.LAST_RUN_FILE, record)
@@ -434,7 +434,7 @@ def test_new_indicators_are_still_tried_when_the_removal_is_called_off(monkeypat
     monkeypatch.setattr(ib, "prepare_indicators", lambda indicators: (new, 0))
     tenant, code = run(monkeypatch, current, [], fake=fake)
     # The first 50 were set aside whole, so nothing is removed; the other 50 still fit.
-    assert "REMOVE" not in tenant.actions()
+    assert not tenant.removals()
     assert set(new[50:]) <= tenant.live and code == 1
 
 
@@ -856,7 +856,7 @@ def test_an_old_smaller_pull_does_not_count_toward_accepting_a_smaller_feed(monk
     run_state._write(run_state.LAST_RUN_FILE, record)
     for _ in range(2):                                       # two more today: not yet three in a row
         tenant, code = run(monkeypatch, current, small)
-        assert "REMOVE" not in tenant.actions() and code == 1
+        assert not tenant.removals() and code == 1
 
 
 def test_after_activating_leftovers_the_run_waits_for_status_to_show_it(monkeypatch, no_sleep):
