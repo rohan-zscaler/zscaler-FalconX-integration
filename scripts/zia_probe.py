@@ -125,15 +125,21 @@ def pace_write() -> None:
 def fresh(z: c.ZiaClient, max_age: float = 200) -> c.ZiaClient:
     """Return a client whose session or token is younger than max_age seconds.
 
-    Legacy: logs out the old session (ZIA activates its pending changes, which
-    only ever touch ProbeTest categories) and logs in a new one.
+    Legacy: logs out the old session and logs in a new one, but only while /status
+    is ACTIVE. A logout activates pending changes, and /status is tenant-wide, so
+    while anything is pending the old session is kept instead: its timeout is idle
+    based, so the status read that checks it also keeps it alive.
     """
     if z.mode == "zidentity":
         max_age = 0.8 * (z.expires_in or 3600)
     if z.authenticated_at is not None and time.monotonic() - z.authenticated_at < max_age:
         return z
     if z.mode == "legacy" and z.authenticated_at is not None:
-        z.logout()
+        code, state, _ = status(z)
+        if code == 200 and state != "ACTIVE":
+            return z
+        if code == 200:
+            z.logout()
     nz = c.ZiaClient(z.mode, z.label)
     nz.log = z.log  # keep one combined log
     info = nz.login()
@@ -626,7 +632,13 @@ def probe_cleanup(args) -> dict[str, Any]:
     activation = {"status": info["status"], "body": out_json(resp)}
     print(f"  activate: {activation}")
     if z.mode == "legacy":
-        z.logout()
+        # Log out only once nothing is pending: /status is tenant-wide, and another
+        # admin's activation can hold this one (INPROGRESS).
+        _, state, _ = status(z)
+        if state == "ACTIVE":
+            z.logout()
+        else:
+            print(f"  not logging out: /status is {state!r}; the session is left to expire")
     return {"deleted": deleted, "activation": activation, "log": z.log}
 
 
