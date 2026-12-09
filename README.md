@@ -28,46 +28,66 @@ pip3 install -r requirements.txt
 ```
 
 ## Configure
-Input your configurations in config.ini. Do not use quotes or ticks for any of these values. Values are read literally: a `%` in a password or secret is written as a single `%`.
+Input your configurations in config.ini. Do not use quotes or ticks for any of these values. Values are read literally: a `%` in a password or secret is written as a single `%`. Put comments on their own line, starting with `#`: text after a value on the same line becomes part of the value.
 
 Most of the fields are self-explanatory, but be sure to put some thought into the LIMIT field. This field determines how many malicious URLs the Intel Bridge will maintain in your ZIA tenant. Zscaler offers different subscription tiers with varying maximum custom URLs (from 25K to 275K). Consider this, as well as your existing custom URL categories when you choose a value: when the quota is full, the category holds the newest indicators that fit, and every run reports the rest and exits with status 1 until `limit` or the quota changes. So for example, if you have a limit of 25K, and are already using 10K in another URL category, consider a value like 14000. That way, you won't go over the limit, and you leave yourself some wiggle room.
 
+**`[CROWDSTRIKE]`**
 
-```ini
-[CROWDSTRIKE]
-client=Your Falcon API Client ID
-secret=Your Falcon API Client Secret
-type=Type of indicators to push (ex: url, domain Default url)
-base_url=Your Falcon API Base URL (ex: https://api.crowdstrike.com)
-limit=Number of indicators to maintain (Max: 275,000; required; the template uses 10000)
-[ZSCALER]
-auth_method=Optional. How the bridge signs in to ZIA: legacy (Default), with the four settings below, or zidentity, with a ZIdentity API client in [ZIDENTITY] (see below)
-hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https://zsapi.zscalerthree.net)) (legacy only)
-username=Your ZIA Username (legacy only)
-password=Your ZIA Password (legacy only)
-token=Your ZIA API token (legacy only)
-category_name=Optional. Name of the custom URL category the bridge keeps (Default CrowdStrike); see below before changing it
-lookup_interval=Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour)
-lookup_cache_days=Optional. Days to remember each URL lookup result (Default 7; 0 turns the cache off)
-skip_zscaler_flagged=Optional. true skips URLs that Zscaler already flags as malicious (Default true); false pushes every indicator and makes no lookups
-activate_pending_changes=Optional. Default false: if ZIA has pending changes that the bridge didn't make (when a run starts, or just before its first write), the run stops without changing or activating anything. Set true only if this ZIA admin is used by the bridge alone
-[CHRON]
-disable_loop=Change this value to 1 if you are running the Intel Bridge via Chron job. This will force the program to quit after running. (Required; 0 loops, as the template has it)
-[LOG]
-log_indicators=Change this value to 1 for indicators to be logged in logs/data_log as they are deleted and loaded. (Required)
-[HTTP]
-connect_timeout=Seconds allowed to establish a connection (Default 10)
-read_timeout=Seconds allowed to wait for a response (Default 120)
-max_retries=Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon; 0 disables retrying (Default 5)
-retry_backoff=Seconds before the first retry; the wait doubles on each retry (Default 30)
-[ZIDENTITY]
-vanity_domain=Only with auth_method=zidentity. The first part of your ZIdentity sign-in address: for https://acme.zslogin.net, acme
-client_id=Only with auth_method=zidentity. The API client's ID
-client_secret=Only with auth_method=zidentity. The API client's secret
-cloud=Optional. The ZIdentity cloud, not your ZIA cloud: leave it blank (production, Default) unless your ZIdentity address is on zsloginbeta.net, then beta (its addresses follow the same pattern; untested). For any other address, set token_url and api_base
-token_url=Optional. Overrides the token endpoint (Default https://<vanity_domain>.zslogin.net/oauth2/v1/token)
-api_base=Optional. Overrides the OneAPI gateway, as https://host with nothing after it (Default https://api.zsapi.net)
-```
+| Setting | What it does |
+|---|---|
+| `client` | Your Falcon API client ID |
+| `secret` | Your Falcon API client secret |
+| `base_url` | Your Falcon API base URL (for example https://api.crowdstrike.com) |
+| `limit` | Required. Number of indicators to keep (the template has 10000). A value above 275,000 is read as 275,000 |
+| `type` | Optional. Type of Falcon indicators to pull: url (Default, the only type tested) or domain (untested). The template leaves it out |
+
+**`[ZSCALER]`**
+
+| Setting | What it does |
+|---|---|
+| `auth_method` | Optional. How the bridge signs in to ZIA: legacy (Default), with the four settings below, or zidentity, with a ZIdentity API client in [ZIDENTITY] (see below) |
+| `hostname` | Your ZIA API base URL, with nothing after the host name (for example https://zsapi.zscalertwo.net, not the admin portal address) (legacy only) |
+| `username` | Your ZIA Username (legacy only) |
+| `password` | Your ZIA Password (legacy only) |
+| `token` | Your ZIA API token (legacy only) |
+| `category_name` | Optional. Name of the custom URL category the bridge keeps (Default CrowdStrike). See below before changing it |
+| `lookup_interval` | Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour) |
+| `lookup_cache_days` | Optional. Days to remember each URL lookup result (Default 7). 0 turns the cache off |
+| `skip_zscaler_flagged` | Optional. true (Default) skips URLs that Zscaler already flags as malicious. false pushes every indicator and makes no lookups |
+| `activate_pending_changes` | Optional. Default false: if ZIA has pending changes that the bridge didn't make (when a run starts, or just before its first write), the run stops without changing or activating anything. Set true only if this ZIA admin is used by the bridge alone |
+
+**`[ZIDENTITY]`**
+
+| Setting | What it does |
+|---|---|
+| `vanity_domain` | Only with auth_method=zidentity. The first part of your ZIdentity sign-in address: for https://acme.zslogin.net, acme |
+| `client_id` | Only with auth_method=zidentity. The API client's ID |
+| `client_secret` | Only with auth_method=zidentity. The API client's secret |
+| `cloud` | Optional. The ZIdentity cloud, not your ZIA cloud: leave it blank (production, Default) unless your ZIdentity address is on zsloginbeta.net, then beta (its addresses follow the same pattern, untested). For any other address, set token_url and api_base |
+| `token_url` | Optional. Overrides the token endpoint (Default https://<vanity_domain>.zslogin.net/oauth2/v1/token) |
+| `api_base` | Optional. Overrides the OneAPI gateway, as https://host with nothing after it (Default https://api.zsapi.net) |
+
+**`[CHRON]`**
+
+| Setting | What it does |
+|---|---|
+| `disable_loop` | Required. 0 (as in the template) runs a cycle every 12 hours and keeps running. 1 runs one cycle and exits, for cron or a systemd timer |
+
+**`[LOG]`**
+
+| Setting | What it does |
+|---|---|
+| `log_indicators` | Required. 1 logs each indicator added or removed in logs/data_log. 0 (as in the template) doesn't |
+
+**`[HTTP]`**
+
+| Setting | What it does |
+|---|---|
+| `connect_timeout` | Seconds allowed to establish a connection (Default 10) |
+| `read_timeout` | Seconds allowed to wait for a response (Default 120) |
+| `max_retries` | Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon. 0 disables retrying (Default 5) |
+| `retry_backoff` | Seconds before the first retry. The wait doubles on each retry (Default 30) |
 
 **`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, a `CrowdStrike` category left by an older version of the bridge is used as before.
 
@@ -159,9 +179,21 @@ Stale entries that ZIA refuses to remove, and that a full replace of the categor
 ## Deploying
 **Don't restart a failed run at once.** With `auth_method=zidentity` there is no session, but the same advice applies: whether the 30-minute rule above counts per token or per client wasn't tested, and if it counts per token, a failed run's idle token could activate a run started within 30 minutes of it mid-run. With legacy sign-in: when a run fails, its ZIA session stays open until the tenant's API session timeout ends it (`apiSessionTimeout` in ZIA's advanced settings; 300 seconds of inactivity on the tenant tested). When it expires, ZIA activates the pending changes of the admin's other live sessions. A run started in the meantime would have its half-made changes activated mid-run. Every step of a run is safe to activate, so this costs no coverage, but it is an activation at a moment nobody chose. So don't let a supervisor restart the bridge right after a failure (systemd `Restart=` without a long `RestartSec=`, a container restart policy). Schedule single runs instead, or use looping mode, which waits an hour after a failed cycle. A schedule makes this unlikely, not impossible: a run that fails within the session timeout before the next scheduled start still leaves its session open into that run.
 
-**cron.** Set `[CHRON] disable_loop=1`, `cd` to the directory that holds `config.ini` (`logs/` and `state/` are found relative to it), and treat exit status 75 as success: it means the previous run is still going, which a long first run can be. For example, every hour:
+**cron.** Set `[CHRON] disable_loop=1`, `cd` to the directory that holds `config.ini` (`logs/` and `state/` are found relative to it), and treat exit status 75 as success: it means the previous run is still going, which a long first run can be. For example, a script:
+```sh
+#!/bin/sh
+# /opt/intel-bridge/run.sh
+cd /opt/intel-bridge || exit 1
+/usr/bin/python3 intelbridge >/dev/null 2>&1
+s=$?
+case $s in
+  0|75) ;;
+  *) echo "Intel Bridge exited with status $s; see /opt/intel-bridge/logs/" ;;
+esac
 ```
-0 * * * * cd /opt/intel-bridge && /usr/bin/python3 intelbridge >/dev/null 2>&1; s=$?; [ $s -eq 0 ] || [ $s -eq 75 ] || echo "Intel Bridge exited with status $s; see /opt/intel-bridge/logs/"
+and a crontab line that runs it every hour:
+```
+0 * * * * /bin/sh /opt/intel-bridge/run.sh
 ```
 cron mails what a job prints, so this mails only when a run fails, stops or is degraded. The run's own log is in `logs/`, so its console output is discarded.
 
@@ -178,7 +210,8 @@ Type=oneshot
 User=intelbridge
 WorkingDirectory=/opt/intel-bridge
 ExecStart=/usr/bin/python3 intelbridge
-# Another run in this directory (a manual run, a dry run, a preflight) holds the lock: not a failure.
+# 75: another run in this directory (a manual run, a dry run, a preflight)
+# holds the lock. That's not a failure.
 SuccessExitStatus=75
 # No Restart=: a failed run's session can activate the next run's changes.
 ```
