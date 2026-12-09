@@ -283,7 +283,7 @@ Adding before removing means that when the first run after an upgrade rewrites e
   - A pull that is incomplete, or less than half the size of the last trusted one, adds its new indicators and keeps the previous ones. An empty pull never lowers that baseline.
   - If URLs had to be set aside in bulk, the removed indicators are added back before activating.
 - **A URL that ZIA refuses no longer stops the run.**
-  - Before pushing, HTML character references such as `&amp;` are decoded (#44), `<` and `>` are percent-encoded and a backslash is read as `/`. URLs that ZIA is known to refuse are filtered out: script-like content (also percent-encoded), references still present after one decode, and more than 1,024 characters.
+  - Before pushing, HTML character references such as `&amp;` are decoded (#44), `<` and `>` are percent-encoded and a backslash is read as `/`. URLs that ZIA is known to refuse are filtered out: script-like content (also percent-encoded), references still present after one decode (also with the `;` percent-encoded, `&amp%3b`, which ZIA reads as `;`), and more than 1,024 characters.
   - If ZIA still rejects a push, the bridge narrows it down to the offending URLs, sets those aside and pushes the rest.
   - A full URL quota is filled with what fits, and the rest is reported.
 - **One ZIA session per run.** The bridge signs in again only after ZIA reports that the session has ended, and activates in that same session. Before, a session that timed out from inactivity before activation (for example during a long Falcon pull at a high `limit`) left the run's changes unactivated.

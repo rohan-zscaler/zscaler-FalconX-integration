@@ -52,6 +52,9 @@ import indicators.indicators as ind
     # forms ZIA accepts must not be filtered out
     ("url_http://evil.example.com/on/onclick=1", "evil.example.com/on/onclick=1"),
     ("url_http://evil.example.com/a;b=1", "evil.example.com/a;b=1"),
+    ("url_http://evil.example.com/?a=1&b=2%3bc", "evil.example.com/?a=1&b=2%3bc"),   # %3b after no name
+    ("url_http://evil.example.com/?a=1&act%3bb", "evil.example.com/?a=1&act%3bb"),   # not an HTML entity
+    ("url_http://evil.example.com/?a=1&lt%3db", "evil.example.com/?a=1&lt%3db"),     # only %3b reads as ";"
     # percent-encoded the way a browser sends them (ZIA accepts %3Cb%3E)
     ("url_http://evil.example.com/a&lt;b&gt;", "evil.example.com/a%3cb%3e"),
     ("url_http://evil.example.com/<b> x", "evil.example.com/%3cb%3e%20x"),
@@ -111,6 +114,10 @@ def test_canonical_entries_are_stable(entry):
     ("domain_evil.123", "ambiguous numeric host"),
     ("domain_", "no host"),
     ("url_http://evil.example.com/a&amp;amp;b", "HTML content"),       # still a reference after one decode
+    # ...also with its ";" percent-encoded, which ZIA reads as ";" (refused live, 2026-12-09)
+    ("url_https://evil.example.com/x/?utm_source=n&amp;amp%3bamp%3butm_medium=email", "HTML content"),
+    ("url_https://evil.example.com/x/?a=1&amp%3Bb=2", "HTML content"),
+    ("url_http://evil.example.com/?a=1&lt%3bb", "HTML content"),
     ("url_http://evil.example.com/onerror=1/x", "firewall"),
     ("url_http://evil.example.com/%3Cscript%3E", "firewall"),
     ("url_http://evil.example.com/" + "a" * 1100, "longer than 1024"),
@@ -161,3 +168,10 @@ def test_a_url_and_a_domain_indicator_for_one_host_become_one_entry(rejected_log
     prepared, n_rejected = ind.prepare_indicators(ids)
     assert prepared == ["evil.example.com"] and n_rejected == 1
     assert "not pushed: invalid hostname" in rejected_log()
+
+
+def test_a_percent_encoded_semicolon_counts_in_either_case():
+    # Entries reach the check lower-cased; the check doesn't rely on that.
+    assert ind.zia_rejection("evil.example.com/?a=1&amp%3Bb=2") == "HTML content"
+    assert ind.zia_rejection("evil.example.com/?a=1&amp%3bb=2") == "HTML content"
+    assert ind.zia_rejection("evil.example.com/?a=1&b=2%3B") is None

@@ -101,6 +101,10 @@ QUERY_SAFE = PATH_SAFE.replace("'", "") + "?"
 # dropped. html.unescape() is not used because it also decodes legacy names
 # without a ";", which would turn ?a=1&region=2 into ?a=1(R)ion=2.
 CHAR_REF_RE = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)")
+# ZIA reads a percent-encoded ";" as ";" before that check: &amp%3b was refused as
+# HTML content (11 Falcon URLs escaped over and over, ?a=1&amp%3bamp%3bb=2, in the
+# scale test on 2026-12-09).
+ENCODED_SEMICOLON_RE = re.compile(r"%3b", re.IGNORECASE)
 # ZIA rejects custom URLs longer than this.
 ZIA_MAX_URL_LENGTH = 1024
 # Content that a firewall in front of the ZIA API answered with 406 "Request
@@ -161,8 +165,10 @@ def decode_char_refs(url):
 
 
 def has_char_ref(url):
-    """True if the URL still contains a real HTML character reference (e.g. double-encoded)."""
-    return any(_decode_char_ref(m) != m.group(0) for m in CHAR_REF_RE.finditer(url))
+    """True if the URL still contains a real HTML character reference (e.g. double-encoded),
+    also with its ";" percent-encoded (&amp%3b), as ZIA reads it."""
+    return any(_decode_char_ref(m) != m.group(0)
+               for text in (url, ENCODED_SEMICOLON_RE.sub(";", url)) for m in CHAR_REF_RE.finditer(text))
 
 
 def zia_rejection(url):
