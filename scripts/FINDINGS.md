@@ -375,3 +375,21 @@ PR 2 (`fe84fbe`, merged into the fork as `3da56e8`) ran from `run/pr1` with `aut
 - `cloud = beta`'s addresses;
 - whether the 30-minute rule counts per client or per token;
 - a portal admin's pending change stopping a OneAPI run (L's did).
+
+## Domain acceptance (`type = domain`, 2026-12-09, `limit=500`, same tenant)
+
+`[CROWDSTRIKE] type = domain` had never been run. The test branch (`test/domain-indicators`, fork PR #19) changes no production code: `type` only sets the Falcon filter, and a `domain_` ID goes through the URL host's canonical form. A domain is pushed as its **bare host**, with no leading dot, by decision (Rohan): subdomains aren't covered. The runs used their own directory (`run/domain`, OneAPI, `category_name = ProbeTest-domain`), so the CrowdStrike category and `run/pr1`'s state weren't touched. Times are UTC.
+
+| Step | Result |
+|---|---|
+| `--preflight` (03:19) | 9 PASS, 1 SKIP; exit 0. Falcon answered `type:'domain'` with **24,609** high-confidence domain indicators, against about 1.9 million URL ones |
+| `--dry-run` (03:20) | 500 pulled, **all usable**: 0 merged, 0 rejected (no `_`, private IPs or other refused forms among the newest 500). 500 looked up in 5 requests; **168 (34%) already flagged by Zscaler**. Plan: create the category, add 332; nothing written; exit 0 |
+| Real run (03:22) | Created `ProbeTest-domain` and activated it (`ACTIVE` in 2 s); 332 of 332 pushed, 0 rejected; `PENDING` → `ACTIVE`; exit 0, 18 s. Lookups came from the dry run's cache |
+| Second and third runs (03:22, 03:22) | 332 already in the category, 168 flagged from the cache; "Nothing changed; nothing to activate"; exit 0 |
+| Cleanup (03:24) | `zia_probe.py cleanup` deleted `ProbeTest-domain` (204) and activated: `ACTIVE` |
+
+The suite had 563 tests. The strict mutation run, with `PR3_FALLBACK` and `PR3_NO_CHANGE`, killed **309 of 309**: the 302 earlier ones (the 7 that were NOT-APPLIED at 302 now apply, after `0379bd9`) and 7 domain mutants in `mutants_domain.py`.
+
+**Still unverified:**
+- the shape of the domain feed beyond its newest 500, such as how common `_` and IP domains are;
+- URLs and domains in one run: Falcon's list filter `type:['url','domain']`, paging with it, and the mix of the two types in the newest N.
