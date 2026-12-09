@@ -723,7 +723,7 @@ class IntelBridge():
     def _preflight_checks(self, report):
         """The checks of preflight(); report(verdict, what, detail) records each."""
         logging.info(f"Preflight: category {zia.zs_url_category}, limit {ind.limit}, indicator type "
-                     f"{ind.cs_indicator_type}, {'single run' if chron == 1 else 'looping'} mode.")
+                     f"{', '.join(ind.cs_indicator_types)}, {'single run' if chron == 1 else 'looping'} mode.")
         for d in ("state", "logs/rejected_log", "logs/data_log"):
             if os.path.isdir(d) and os.access(d, os.W_OK):
                 report("PASS", f"{d}/", "writable")
@@ -736,7 +736,7 @@ class IntelBridge():
         if ok:
             report("PASS", "Falcon API", f"the API client may read indicators; "
                    f"{'an unknown number of' if detail is None else detail} high-confidence "
-                   f"{ind.cs_indicator_type} indicators (limit {ind.limit})")
+                   f"{' and '.join(ind.cs_indicator_types)} indicators (limit {ind.limit})")
         else:
             report("FAIL", "Falcon API", f"{detail}. The API client needs Indicators (Falcon Intelligence): Read.")
         try:
