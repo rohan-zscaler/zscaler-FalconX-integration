@@ -29,9 +29,11 @@ dir = os.path.dirname(os.path.realpath(__file__))
 # stored twice and the diff against the category is exact:
 # - an IP-literal indicator becomes the bare IP, meant to block that server on
 #   every port and path (ip/path variants of a C2 server were separate entries);
-# - a domain indicator becomes host/path?query, without scheme, credentials, port
+# - a URL indicator becomes host/path?query, without scheme, credentials, port
 #   or fragment. The query is kept: without it, one indicator on a shared service
 #   (forms.office.com/...?id=X) would block the whole service;
+# - a domain indicator (type = domain) becomes its bare host, which doesn't cover
+#   its subdomains;
 # - everything lower case, as ZIA's URL format guidelines require.
 # How ZIA matches these against traffic (case in paths, queries, a bare IP across
 # ports) can't be checked through its API and has not been verified.
