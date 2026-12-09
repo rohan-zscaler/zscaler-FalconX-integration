@@ -273,6 +273,36 @@ The read and the replace are each sent once: no retries and no new session. Sent
 
 Adding before removing means that when the first run after an upgrade rewrites existing entries into the canonical form, their threats stay covered even if the run stops partway, provided ZIA matches the canonical form as it did the old one (see "Not verified" below). The exception is when the URL quota has no room to spare; then additions have to wait for removals.
 
+# Development
+
+From the repo root, with `requirements-dev.txt` installed:
+
+```bash
+python -m pytest -q
+```
+```bash
+ruff check
+```
+
+The tests make no network calls: HTTP is mocked, and sockets and DNS are blocked. `ruff check` looks for errors only (`ruff.toml`): undefined names, unused imports and variables, and syntax errors.
+
+**Mutation check.** `scripts/mutation/` holds hand-written mutants, each of which breaks the bridge in one small way. The check passes only if the tests catch every one:
+
+```bash
+mkdir -p /tmp/mut-src
+git archive HEAD intelbridge tests | tar -x -C /tmp/mut-src
+python scripts/mutation/mutate.py /tmp/mut-src /tmp/mut-work \
+    scripts/mutation/mutants*.py
+```
+
+It takes about 10 minutes.
+- **A mutant that survives** marks a gap in the tests.
+- **A mutant reported NOT-APPLIED** targets code that has changed. Update it or drop it in the same change.
+
+**CI.**
+- The tests (Python 3.10 to 3.15 on Linux, 3.13 on macOS) and the lint run on every pull request.
+- The mutation check runs every Monday, and on demand under **Actions → Mutation → Run workflow**.
+
 # Patch Notes
 
 **Reliability fixes**
