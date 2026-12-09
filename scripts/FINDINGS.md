@@ -245,7 +245,7 @@ All runs were made from `run/pr1`. `observe.py` polled `/status` and the categor
 - The holder was interrupted before its cleanup, so a `ProbeTest-*-acceptance-*` category was left in the tenant. Run `zia_probe.py cleanup` to delete all probe categories.
 
 **Still unverified:**
-- whether `/status`, and activation, cover pending changes made by other admins;
+- whether `/status`, and activation, cover pending changes made by other admins (answered in "OneAPI and activation scope", below);
 - traffic matching: case in paths, query strings, a bare IP on every port;
 - the lock across real concurrent runs on the tenant. Real-process tests cover it; it wasn't run live.
 
@@ -351,3 +351,27 @@ Not seen: a 429 on a PUT, and a gateway 429.
 - **`activate_pending_changes` can't activate another admin's changes.** The bridge's activation is just queued behind them. The flag only matters for leftovers of the bridge's own admin, and in legacy mode those go live by themselves about 5 minutes after the session dies, when nobody else is editing.
 - **A run that dies mid-sync goes live by itself,** or joins the queue if others are editing. In legacy mode that's about 5–6 minutes after its session's last request; in OneAPI mode about 30 minutes after the client's last request. Add-first ordering is what keeps either safe. With nobody else editing, a crash's partial state goes live without anyone activating it, so the next run must expect to find it live, not pending: it then sees `ACTIVE` and drops its record, as designed.
 - **PR 2's tokens can be simple.** One token per run, and a new one on a 401. No keepalive is needed, and there are no cross-token hazards in the window tested.
+
+## PR 2 acceptance (OneAPI, 2026-12-09, `limit=500`, same tenant)
+
+PR 2 (`fe84fbe`, merged into the fork as `3da56e8`) ran from `run/pr1` with `auth_method = zidentity` and the API client Z (`disable_loop=1`). The suite had 544 tests; the strict mutation run killed 302 of 302 mutants. Times are UTC.
+
+| Step | Result |
+|---|---|
+| `--preflight` (02:11) | 9 PASS, 1 SKIP; exit 0. `PASS ZIA sign-in: API client ****<last 4> (token from <vanity>.zslogin.net) at api.zsapi.net`. `/status`, the category (251 entries), the URL quota and `/urlLookup` all answered through the gateway. The SKIP is the admin role, by design. Its text said "this admin" for an API client; fork PR #16 fixes it. No logout |
+| `--dry-run` (02:12) | Plan: 3 kept, 452 new (113 flagged), 339 to add, 248 stale, trusted (455 vs 401). 437 URLs looked up in 5 requests, no 429. Its `/status` re-check read "Pending changes: none". Nothing written; exit 0 |
+| Real run (02:13) | 346 of 346 pushed, 249 of 249 removed, 0 rejected. `/status` `PENDING`, then the activation, then `ACTIVE` 2 s later. One token, no 401, no logout; exit 0, 20 s |
+| Real run, steady state (02:14) | 335 kept; 9 added, 13 removed; `PENDING` → `ACTIVE`; exit 0, 19 s |
+| A pending change held by L (`hold_pending.py`, 02:15:03–02:18:11) | Two bridge runs (02:15:51 and 02:16:18) each got a token, read `/status` `PENDING`, and stopped before reading the category: "cannot tell are its own", with the OneAPI wording ("With OneAPI the bridge has no session, so stopping doesn't log out onto those changes"); exit 1. The holder's reads, every 20 s, stayed `PENDING` until its cleanup deleted the category and activated (`ACTIVE` at 02:18:11) |
+| Final `--preflight` (02:18) | `ACTIVE: nothing is pending`; the category had 344 entries, which is 251 + 346 − 249 + 9 − 13 |
+
+**What this adds:**
+- **A whole sync works through OneAPI**: the token, the reads, ADD and REMOVE, the activation and the `ACTIVE` check. Z's ZIA role was never read, but it was enough to edit the category and activate.
+- **The stop holds across identities.** PR 1's acceptance used a change held by the bridge's own admin. Here a legacy admin's change stopped an API client's run before any write.
+
+**Still unverified (OneAPI):**
+- a token that has actually expired, and a 401 in the middle of a live run (both are covered only by tests);
+- a looping run, which gets a new token every cycle;
+- `cloud = beta`'s addresses;
+- whether the 30-minute rule counts per client or per token;
+- a portal admin's pending change stopping a OneAPI run (L's did).
