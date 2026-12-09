@@ -31,7 +31,17 @@ import indicators.indicators as ind
     ("url_https://story-on.com/category/%EC%83%9D", "story-on.com/category/%ec%83%9d"),
     ("url_http://exämple.com/x", "xn--exmple-cua.com/x"),                 # IDN -> punycode, not mangled
     ("url_http://example.com/ä", "example.com/%c3%a4"),
+    # domain indicators (type = domain): the bare host, with the same rules as a URL's host
     ("domain_evil.example.com", "evil.example.com"),
+    ("domain_EVIL.Example.COM", "evil.example.com"),
+    ("domain_evil.example.com.", "evil.example.com"),
+    ("domain_evil.example.com:8443", "evil.example.com"),
+    ("domain_user@evil.example.com", "evil.example.com"),
+    ("domain_exämple.com", "xn--exmple-cua.com"),
+    ("domain_xn--exmple-cua.com", "xn--exmple-cua.com"),
+    ("domain_199.187.25.100", "199.187.25.100"),
+    ("domain_evil.example.com/a", "evil.example.com/a"),               # a path, if Falcon ever sends one
+    ("domain_evil.example.com?x=1", "evil.example.com/?x=1"),
     # IP literals: the bare IP, which blocks the whole server
     ("url_http://199.187.25.100:52660/?a=a64&h=199.187.25.100&t=ws_&p=52660", "199.187.25.100"),
     ("url_mtls://209.25.143.16:24947", "209.25.143.16"),
@@ -95,6 +105,11 @@ def test_canonical_entries_are_stable(entry):
     ("url_http://localhost/x", "invalid hostname"),
     ("url_http://evil.exa_mple.com/x", "invalid hostname"),            # the whole host is checked
     ("url_file:///C:/x", "file indicator"),
+    ("domain_10.1.2.3", "not a public IP"),
+    ("domain_my_host.example.com", "invalid hostname"),                # "_" is outside the host check
+    ("domain_localhost", "invalid hostname"),
+    ("domain_evil.123", "ambiguous numeric host"),
+    ("domain_", "no host"),
     ("url_http://evil.example.com/a&amp;amp;b", "HTML content"),       # still a reference after one decode
     ("url_http://evil.example.com/onerror=1/x", "firewall"),
     ("url_http://evil.example.com/%3Cscript%3E", "firewall"),
@@ -137,3 +152,12 @@ def test_variants_of_one_threat_collapse_to_one_entry_in_feed_order(rejected_log
     assert prepared == ["evil.example.com/a", "210.16.67.181", "other.example.com"]
     assert n_rejected == 1
     assert "not pushed: not a public IP address" in rejected_log()
+
+
+def test_a_url_and_a_domain_indicator_for_one_host_become_one_entry(rejected_log):
+    # Both types give the same entry, so a feed with both pushes the host once.
+    ids = ["url_http://evil.example.com/", "domain_evil.example.com", "domain_EVIL.example.com.",
+           "domain_my_host.example.com"]
+    prepared, n_rejected = ind.prepare_indicators(ids)
+    assert prepared == ["evil.example.com"] and n_rejected == 1
+    assert "not pushed: invalid hostname" in rejected_log()
