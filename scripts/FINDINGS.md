@@ -390,6 +390,32 @@ PR 2 (`fe84fbe`, merged into the fork as `3da56e8`) ran from `run/pr1` with `aut
 
 The suite had 563 tests. The strict mutation run, with `PR3_FALLBACK` and `PR3_NO_CHANGE`, killed **309 of 309**: the 302 earlier ones (the 7 that were NOT-APPLIED at 302 now apply, after `0379bd9`) and 7 domain mutants in `mutants_domain.py`.
 
-**Still unverified:**
-- the shape of the domain feed beyond its newest 500, such as how common `_` and IP domains are;
-- URLs and domains in one run: Falcon's list filter `type:['url','domain']`, paging with it, and the mix of the two types in the newest N.
+**Still unverified:** the shape of the domain feed beyond its newest 500, such as how common `_` and IP domains are. (URLs and domains in one run: see the next section.)
+
+## URLs and domains in one run (`type = url,domain`, 2026-12-09, same tenant)
+
+Rohan's requirement: one run pulls both types from Falcon into the one category, without two copies of the bridge. His decision: they share one `limit`.
+
+**Read-only Falcon probe** (`probe_falcon_types.py`, 03:31 UTC):
+
+| | Observed |
+|---|---|
+| Counts | `type:'url'` 1,914,743; `type:'domain'` 24,612. `type:['url','domain']` and `(type:'url',type:'domain')` both count exactly 1,939,355, the sum |
+| Paging | 10 pages for 10,000 IDs, 0 repeats. Falcon's Next-Page filter on page 2+ kept the list: `type:['url','domain']+malicious_confidence:'high'+_marker:<'…'` |
+| Order | The combined newest 2,000 are all within the union of each type's newest 2,000: the same newest-first order |
+| Mix (domains in the newest N) | 100: 9%; 500: 4.2%; 1,000: 2.2%; 2,000: 19.6%; 5,000: 9.9%; 10,000: 13.1%. Domains arrive in bursts |
+
+**Live acceptance** (fork PR #20, `feat/url-and-domain` @ `13423ec`, `run/domain`, OneAPI, `limit=2000`; the category was named `ProbeTest-domain` again):
+
+| Step | Result |
+|---|---|
+| `--preflight` (03:37) | "indicator type url, domain"; 1,939,349 high-confidence url and domain indicators; 9 PASS, 1 SKIP; exit 0 |
+| `--dry-run` (03:37) | 2 pages, "2000 (1607 url, 393 domain)"; 1,756 distinct (239 merged; 4 private IPs and 1 file indicator rejected); 1,366 looked up, 390 from the domain runs' cache; 497 flagged. Plan: create the category, add 1,259. Trusted (1,756 against 500) |
+| Real run (03:40) | Created the category and activated it; 1,259 of 1,259 pushed, 0 rejected; `PENDING` → `ACTIVE`; exit 0, 23 s |
+| Second run (03:41) | 1,258 kept; the feed moved by one (1,606/394 → 1,607/393): +1, then −1; `ACTIVE`; exit 0 |
+
+The suite had 579 tests. The strict mutation run, with all the lists and PR 3's optional groups, killed **316 of 316**: the 302 earlier ones plus 14 in `mutants_domain.py` (D01–D14). D13 was first written as an equivalent mutant (reverse-sorting `{url, domain}` gives the intended order) and was replaced.
+
+**What this shows:**
+- **One query covers both types,** with the bridge's paging unchanged.
+- **The split follows Falcon's recent updates.** With a shared `limit`, a category's mix of URLs and domains changes from run to run; the README says so.
