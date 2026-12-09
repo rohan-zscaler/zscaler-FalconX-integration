@@ -438,3 +438,32 @@ These runs came from `run/pr1` with OneAPI and `type = url,domain`, on fork `mai
 **Still open:**
 - **No known-rejected cache.** The plan's PR 1 called for one, but it was never built. A URL ZIA refuses in a pattern the pre-filter doesn't know is sent again, and isolated again, on every run.
 - **The lookup's 400** ("incompatible with the URL look-up API") on one batch of 100 wasn't narrowed down. Those entries aren't cached, so they are looked up again while they stay new.
+
+## Load and looping test (2026-12-09, same tenant, the CrowdStrike category)
+
+Ten cycles ran from `run/pr1` with `type = url,domain`, on fork `main` after #22. An outer shell loop started single runs (`disable_loop=1`) every 3 hours. Cycle 9 used looping mode itself. Times are local (EST).
+
+| Cycle | Setup | Result |
+|---|---|---|
+| 1 (00:26) | OneAPI, `limit=20000` | 20 pages (16,986 url, 3,014 domain); 14,089 distinct, 62 rejected before sending (47 HTML content). 5,514 lookups. **+3,204**, 0 refused; exit 0, 11 m 21 s |
+| 2–4 (03:37, 06:39, 09:40) | same, 3 h apart | +105/−98, +92/−123, +112/−62; about 130–160 lookups each; exit 0, 1 m 26 s to 1 m 44 s |
+| 5 (12:42) | same | **Large real churn in Falcon**: only 3,161 entries were still in the newest 20,000. 11,832 lookups in 22 min, with no 429. **+8,582 (2 PUTs), then −5,446**; the trust guard didn't hold the removal back (a complete, full-size pull); exit 0, 24 m 22 s |
+| 6 (13:29) | OneAPI, `limit=50000` | 50 pages (41,091 url, 8,909 domain); 38,048 distinct. **One SSL drop** on `/urlLookup` (`UNEXPECTED_EOF_WHILE_READING`), retried after 30 s. +11,259, −13; exit 0, 26 m 40 s. 15,059 of the new entries were flagged, so the quota didn't fill |
+| 7 (14:01) | **legacy**, `limit=50000` | Signed in, then logged out after `ACTIVE`. +317, −136; exit 0, 3 m 32 s |
+| 8 (14:07) | legacy, `limit=100000` | 100 pages (81,188 url, 18,812 domain); 67,656 distinct. 29,325 lookups in about 54 min, with no 429. **At 14:40:11 ZIA ended the busy legacy session with 412**, about 27 min after its sign-in, with a lookup every 10 s. The bridge signed in again (1/3) and went on. **Quota full**: "holds the newest 24,987 indicators; the 12,292 new ones older than all of them are not added". +1,817, −45, then +45 into the freed room; degraded; **exit 1**, as designed, 59 m 44 s |
+| 9 (15:14) | legacy, `limit=100000`, **`disable_loop=0`** | 608 lookups. **Eviction**: "the 372 oldest indicators will be retired to make room for newer ones": −372 retired, then +372; degraded. Then "Looping enabled. Sleeping for 12 hours...", and the process stayed up until it was stopped by hand. 6 m 38 s |
+| 10 (15:24) | legacy, **`limit=1000`** | The trust guard allowed the shrink. "Removing 24,346 stale indicators" was **killed by Ctrl+C** after two PUTs of 5,000. **The rerun 44 s later**: "A previous run of the bridge stopped before activating; activating its pending changes now" (`ACTIVE` in 4 s), then −14,346 of 14,346, `ACTIVE`, logout; 1 m 5 s. The category ended at 641 entries |
+
+**What this shows:**
+- **Steady state every 3 hours:** about 100 adds and 100 removes, in about 1.5 minutes.
+- **Large churn, up to 50 and 100 pages, and very large pushes and removals all worked.** The largest were +11,259 and −24,346.
+- **Two scaling paths worked live for the first time:** the quota-full path that keeps the newest entries, and eviction.
+- **The run's own recovery after a crash mid-push worked live for the first time.**
+- **Looping mode's sleep worked.**
+- **ZIA refused nothing** in any cycle, and every activation reached `ACTIVE`.
+
+**Open:**
+- **The legacy session ended mid-run with 412 while busy, after about 27 min.** That suggests ZIA caps a session's lifetime regardless of activity. It's unconfirmed (one event), and a probe would settle it.
+- **The risk:** a session ending during the writes would activate a partial sync. Add-first keeps coverage, but it would be an activation nobody chose. A possible fix is to sign in again before the first write when the session is old; nothing is pending at that point.
+- **Not tested:** a second looping cycle in-process (it needs a shorter `CYCLE_SECONDS`), and the 1-hour retry after a failed cycle.
+- **About 1 lookup batch in 100 answers 400** "incompatible with the URL look-up API"; those entries are pushed without a lookup. The batches weren't narrowed down.
