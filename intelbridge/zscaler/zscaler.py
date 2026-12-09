@@ -11,7 +11,8 @@ import time
 import json
 import math
 from urllib.parse import urlsplit
-from auth.auth import zs_auth, zs_logout
+import auth.auth as auth
+from auth.auth import auth_header, keep_headers, zs_auth, zs_logout
 from zscaler import lookup_cache, run_state
 from util.util import (config_flag, increment, load_http_settings, log_http_error,
                        retry_after_seconds, wait_before_retry, write_data, write_rejected)
@@ -20,7 +21,6 @@ from util.util import (config_flag, increment, load_http_settings, log_http_erro
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 zs_config = config['ZSCALER']
-zs_hostname = str(zs_config['hostname'])
 DEFAULT_CATEGORY_NAME = "CrowdStrike"
 
 
@@ -162,12 +162,12 @@ def _send_once(method, path, token, write=False, **kwargs):
             have applied (a 2xx, a 5xx, no reply) is counted in writes_maybe_applied
     returns: the response
     """
-    url = f"{zs_hostname}/api/v1{path}"
+    url = f"{auth.zia_api_base}{path}"
     _refuse_writes_if_read_only(method, url)
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
-               'User-Agent': 'Zscaler-FalconX-Intel-Bridge-v2', 'cookie': "JSESSIONID=" + str(token)}
+               'User-Agent': 'Zscaler-FalconX-Intel-Bridge-v2', **auth_header(token)}
     try:
-        response = requests.request(method, url, headers=headers, allow_redirects=False,
+        response = requests.request(method, url, headers=headers, allow_redirects=False, auth=keep_headers,
                                     timeout=http_settings.timeout, **kwargs)
     except TRANSIENT_ERRORS:
         if write:
@@ -225,14 +225,15 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
     - 429: wait for Retry-After, up to MAX_RATE_LIMIT_WAIT_SECONDS in total.
     - 401 and 412: sign in again, at most MAX_AUTH_RETRIES times. A legacy API
       session ends after the tenant's API session timeout (300 s of inactivity
-      on the tested tenant) and then answers 401 SESSION_NOT_VALID.
+      on the tested tenant) and then answers 401 SESSION_NOT_VALID. A refused
+      OneAPI token answers 401 (an expired one, after 24 hours, wasn't seen).
     Redirects are not followed; a 3xx is returned like any other status.
 
     Args:
         method: HTTP method.
         url: Absolute request URL.
-        headers: Request headers; the cookie is updated in place on re-auth.
-        token: The current JSESSIONID.
+        headers: Request headers; the auth header is updated in place on re-auth.
+        token: The current token (a JSESSIONID, or a OneAPI access token).
         write: True for a request that changes the configuration: attempts that
             may have been applied are counted (see _send_write).
         idempotent: False to raise instead of retrying after a connection error,
@@ -241,7 +242,7 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
 
     Returns:
         (response, token): the first response that is not retried, and the
-        session token that is valid now.
+        token that is valid now.
 
     Raises:
         requests.exceptions.RequestException: When retries are used up.
@@ -255,7 +256,7 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
     rate_limited_for = 0
     while True:
         try:
-            response = requests.request(method, url, headers=headers, allow_redirects=False,
+            response = requests.request(method, url, headers=headers, allow_redirects=False, auth=keep_headers,
                                         timeout=http_settings.timeout, **kwargs)
         except TRANSIENT_ERRORS as err:
             if write:
@@ -303,11 +304,13 @@ def _send(method, url, headers, token, write=False, idempotent=True, **kwargs):
             if auth_retries > MAX_AUTH_RETRIES:
                 log_http_error(response)
                 raise RuntimeError(f"[Zscaler API] {status} from {_path(url)} after "
-                                   f"{MAX_AUTH_RETRIES} new sessions; giving up.")
-            logging.info(f"[Zscaler API] {status} (session ended): signing in again "
+                                   f"{MAX_AUTH_RETRIES} new {'sessions' if auth.HAS_SESSION else 'tokens'}; "
+                                   f"giving up.")
+            logging.info(f"[Zscaler API] {status} ({'session ended' if auth.HAS_SESSION else 'token refused'}): "
+                         f"signing in again "
                          f"({auth_retries}/{MAX_AUTH_RETRIES}).")
             token = zs_auth()
-            headers["cookie"] = "JSESSIONID=" + str(token)
+            headers.update(auth_header(token))
             continue
         return response, token
 
@@ -347,8 +350,8 @@ def validate_category(token, create=True):
     headers = {'content-type': 'application/json',
                'cache-control': 'no-cache',
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/lite", headers, token)
+               **auth_header(token)}
+    response, token = _send("GET", f"{auth.zia_api_base}/urlCategories/lite", headers, token)
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as err:
@@ -381,8 +384,8 @@ def read_category(token, category_id):
     """The category's current content ({'urls', 'dbCategorizedUrls', 'has_seed'}) and the current token."""
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/{category_id}", headers, token)
+               **auth_header(token)}
+    response, token = _send("GET", f"{auth.zia_api_base}/urlCategories/{category_id}", headers, token)
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as err:
@@ -402,8 +405,8 @@ def read_category_object(token, category_id):
     """The category as GET /urlCategories/{id} returns it, every field, and the current token."""
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/{category_id}", headers, token)
+               **auth_header(token)}
+    response, token = _send("GET", f"{auth.zia_api_base}/urlCategories/{category_id}", headers, token)
     response.raise_for_status()
     body = response.json()
     if not isinstance(body, dict):
@@ -505,8 +508,8 @@ def get_status(token):
     changes (an API client's to the legacy admin, and the other way round).
     """
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
-               'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", f"{zs_hostname}/api/v1/status", headers, token)
+               **auth_header(token)}
+    response, token = _send("GET", f"{auth.zia_api_base}/status", headers, token)
     response.raise_for_status()
     return (response.json() or {}).get('status'), token
 
@@ -519,8 +522,8 @@ def get_remaining_quota(token):
     like any other call.
     """
     headers = {'content-type': 'application/json', 'cache-control': 'no-cache',
-               'cookie': "JSESSIONID=" + str(token)}
-    response, token = _send("GET", f"{zs_hostname}/api/v1/urlCategories/urlQuota", headers, token)
+               **auth_header(token)}
+    response, token = _send("GET", f"{auth.zia_api_base}/urlCategories/urlQuota", headers, token)
     if not response.ok:
         logging.warning(f"[Zscaler API] Could not read the URL quota (HTTP {response.status_code}).")
         return None, token
@@ -538,11 +541,11 @@ def create_catagory(token):
     returns: (new category id and content, current Zscaler API Auth token)
     """
     logging.info(f"Creating URL category {zs_url_category}")
-    url = f"{zs_hostname}/api/v1/urlCategories"
+    url = f"{auth.zia_api_base}/urlCategories"
     headers = {'content-type': "application/json",
                'cache-control': "no-cache",
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
+               **auth_header(token)}
     # No "id": ZIA assigns it, and rejects an integer id with
     # 400 "Request body is invalid." (issue #40).
     payload = {
@@ -637,10 +640,10 @@ def look_up_indicators(indicators, token):
     to_check = [u for u in dict.fromkeys(indicators) if u not in cache]
     logging.info(f"[Zscaler API] Beginning URL look up loop: {len(to_check)} to look up, "
                  f"{len(indicators) - len(to_check)} from the lookup cache")
-    url =  f"{zs_hostname}/api/v1/urlLookup"
+    url =  f"{auth.zia_api_base}/urlLookup"
     headers = {'content-type': "application/json",
                'cache-control': "no-cache",
-               'cookie': "JSESSIONID=" + str(token)}
+               **auth_header(token)}
     chunks = split_indicators(to_check)
     print(f"{'='*20}Zscaler API URL Lookup{'='*20}")
     progress = [0, 0, len(chunks), "Looking up URLs in indicator chunk"]
@@ -687,11 +690,11 @@ def push_indicators(token, category, indicators, deleted):
     returns: (counts from put_chunks, current Zscaler API Auth token)
     """
     action = "ADD_TO_LIST" if not deleted else "REMOVE_FROM_LIST"
-    url = f"{zs_hostname}/api/v1/urlCategories/{category}?action={action}"
+    url = f"{auth.zia_api_base}/urlCategories/{category}?action={action}"
     headers = {'content-type': "application/json",
                'cache-control': "no-cache",
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
+               **auth_header(token)}
     progress = [0, 0, math.ceil(len(indicators['urls']) / PUT_CHUNK_SIZE), "Posting URLs in indicator chunk"]
     print(f"{'='*22 if deleted else '='*22}"
           f"{'Removing Old' if deleted else 'Posting New'}* URL's"
@@ -890,12 +893,12 @@ def save_changes(token, logout=True):
               the last status /status showed)
     """
     logging.info(f"[Zscaler API] Activating changes")
-    status_url = f"{zs_hostname}/api/v1/status"
-    save_url = f"{zs_hostname}/api/v1/status/activate"
+    status_url = f"{auth.zia_api_base}/status"
+    save_url = f"{auth.zia_api_base}/status/activate"
     headers = {'content-type': "application/json",
                'cache-control': "no-cache",
                'User-Agent' :'Zscaler-FalconX-Intel-Bridge-v2',
-               'cookie': "JSESSIONID=" + str(token)}
+               **auth_header(token)}
     status_response, token = _send("GET", status_url, headers, token)
     try:
         status_response.raise_for_status()

@@ -32,24 +32,33 @@ class Falcon:
 
 def preflight(monkeypatch, falcon=None, status="ACTIVE", lite=None, category_urls=("a.example.com", zs.SEED_URL),
               quota=(200, {"remainingUrlsQuota": 24000}), lookup=200, admins=(200, [ADMIN]),
-              roles=(200, [ROLE]), sign_in=200):
-    """One --preflight against mocked APIs. returns: (exit status, every ZIA request made)"""
+              roles=(200, [ROLE]), sign_in=200, api=API, mock_sign_in=None):
+    """One --preflight against mocked APIs.
+
+    api is the ZIA API base the mocks answer at; mock_sign_in(rsps), if given,
+    mocks the sign-in instead of a legacy session.
+    returns: (exit status, every ZIA request made)
+    """
     falcon = falcon or Falcon()
     monkeypatch.setattr(ib, "cs_auth", lambda: falcon)
     lite = [{"id": "CUSTOM_01", "configuredName": "CrowdStrike"}] if lite is None else lite
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        rsps.add(responses.POST, f"{API}/authenticatedSession", status=sign_in, json={},
-                 headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"} if sign_in == 200 else {})
-        rsps.add(responses.DELETE, f"{API}/authenticatedSession", json={})
-        rsps.add(responses.GET, f"{API}/status", json={"status": status})
-        rsps.add(responses.GET, f"{API}/urlCategories/lite", json=lite)
-        rsps.add(responses.GET, f"{API}/urlCategories/CUSTOM_01", json={"id": "CUSTOM_01", "urls": list(category_urls)})
-        rsps.add(responses.GET, f"{API}/urlCategories/urlQuota", status=quota[0], json=quota[1])
-        rsps.add(responses.POST, f"{API}/urlLookup", status=lookup, json=[{"url": zs.SEED_URL}])
-        rsps.add(responses.GET, f"{API}/adminUsers", status=admins[0], json=admins[1])
-        rsps.add(responses.GET, f"{API}/adminRoles/lite", status=roles[0], json=roles[1])
+        if mock_sign_in:
+            mock_sign_in(rsps)
+        else:
+            rsps.add(responses.POST, f"{api}/authenticatedSession", status=sign_in, json={},
+                     headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"} if sign_in == 200 else {})
+        rsps.add(responses.DELETE, f"{api}/authenticatedSession", json={})
+        rsps.add(responses.GET, f"{api}/status", json={"status": status})
+        rsps.add(responses.GET, f"{api}/urlCategories/lite", json=lite)
+        rsps.add(responses.GET, f"{api}/urlCategories/CUSTOM_01", json={"id": "CUSTOM_01", "urls": list(category_urls)})
+        rsps.add(responses.GET, f"{api}/urlCategories/urlQuota", status=quota[0], json=quota[1])
+        rsps.add(responses.POST, f"{api}/urlLookup", status=lookup, json=[{"url": zs.SEED_URL}])
+        rsps.add(responses.GET, f"{api}/adminUsers", status=admins[0], json=admins[1])
+        rsps.add(responses.GET, f"{api}/adminRoles/lite", status=roles[0], json=roles[1])
         code = ib.IntelBridge().preflight()
-        calls = [(c.request.method, c.request.url.split("/api/v1")[1].split("?")[0]) for c in rsps.calls]
+        calls = [(c.request.method, c.request.url.split("/api/v1")[1].split("?")[0]) for c in rsps.calls
+                 if "/api/v1" in c.request.url]
     assert not zs.READ_ONLY and not run_state.READ_ONLY
     return code, calls
 
