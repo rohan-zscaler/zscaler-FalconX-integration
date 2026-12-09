@@ -1,0 +1,41 @@
+name: Mutation
+
+# Do the tests still catch bugs? Each hand-written mutant in scripts/mutation/
+# breaks the bridge in one small way; the run fails if any mutant survives the
+# test suite, or no longer applies because the code it targets changed.
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation
+  cancel-in-progress: false
+
+jobs:
+  mutate:
+    name: mutation check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      # The mutants run against an archive of the commit, never the checkout itself.
+      - name: Run every mutant
+        run: |
+          mkdir -p "$RUNNER_TEMP/mut-src"
+          git archive HEAD intelbridge tests | tar -x -C "$RUNNER_TEMP/mut-src"
+          python scripts/mutation/mutate.py "$RUNNER_TEMP/mut-src" "$RUNNER_TEMP/mut-work" scripts/mutation/mutants*.py
