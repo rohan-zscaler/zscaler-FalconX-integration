@@ -419,3 +419,22 @@ The suite had 579 tests. The strict mutation run, with all the lists and PR 3's 
 **What this shows:**
 - **One query covers both types,** with the bridge's paging unchanged.
 - **The split follows Falcon's recent updates.** With a shared `limit`, a category's mix of URLs and domains changes from run to run; the README says so.
+
+## Scale test (2026-12-09, same tenant, the CrowdStrike category)
+
+These runs came from `run/pr1` with OneAPI and `type = url,domain`, on fork `main` after #20 and #21. The plan asked for a run at `limit` about 10,000 and one with the quota full. Times are UTC.
+
+| Run | Result |
+|---|---|
+| `limit=10000` (03:53–04:05) | 10 Falcon pages: 8,689 url, 1,311 domain; 7,211 distinct (2,784 merged, 5 rejected). 344 kept; 6,867 new, of which 2,612 were flagged. 5,966 looked up in 60 requests, about 10 s each; one (#32) answered 400 "incompatible with the URL look-up API", so its 100 were pushed unlooked-up, as designed. **4,255 of 4,255 pushed in one PUT (11 s)**, 0 rejected; `PENDING` → `ACTIVE` in 2 s; exit 0, 11 min 47 s. **One OneAPI token for the whole run**, with no 401 |
+| Quota full: `fill_quota.py --leave 100` (04:22) | 20,287 placeholder URLs in a throwaway category (PUTs of 10,000, 10,000 and 287, about 17 s each); activated; **100 free** |
+| `limit=12000`, quota full (04:36–04:39) | 4,599 kept; 3,987 new, 3,199 flagged, so 788 to add. "The custom URL quota holds the newest 4699 indicators; the 688 new ones older than all of them are not added." **100 of 100 pushed, 688 skipped, 0 evicted.** The extra 2,000 reached further back in time, so they were older than every kept entry. No 403. Degraded; **exit 1**, as designed |
+| Filler released (04:41) | Category deleted (204), activated, 20,288 free |
+| Room back (04:41–04:47) | 688 to add: **677 pushed, 11 refused** by ZIA with 400 "URLs must not contain HTML content", isolated by halving (about 45 writes) and set aside; exit 0, 5 min 52 s |
+| With fork PR #22 (04:54) | "Rejected 12 indicators: HTML content" at prepare (the 11, plus one new variant); 0 refused by ZIA; 1 pushed; exit 0, **47 s** |
+
+**The 11 refusals.** Two phishing URLs had been HTML-escaped over and over, with each `;` percent-encoded: `?utm_source=nvecta&amp%3bamp%3bamp%3b…&utm_medium=email`, in 10 variants of one and 2 of the other. ZIA reads `%3b` as `;` and refuses `&amp;` as HTML content. The pre-filter looked only for a literal `;`. Fork PR #22 also reads `%3b` as `;`, and nothing broader. The strict mutation run killed 320 of 320, 4 of them (`mutants_prefilter.py`) for this check.
+
+**Still open:**
+- **No known-rejected cache.** The plan's PR 1 called for one, but it was never built. A URL ZIA refuses in a pattern the pre-filter doesn't know is sent again, and isolated again, on every run.
+- **The lookup's 400** ("incompatible with the URL look-up API") on one batch of 100 wasn't narrowed down. Those entries aren't cached, so they are looked up again while they stay new.
