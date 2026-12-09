@@ -274,3 +274,80 @@ PR 3a (`feat/pr3-operability` @ `4f98205`) and PR 3b (`feat/pr3-refused-removals
 - removing *real* legacy entries with the replace (this tenant has none, and none can be created now);
 - a replace above 10,000 URLs;
 - whether `/adminRoles/{id}` (not `/lite`) shows role permissions.
+
+## OneAPI and activation scope (2026-12-08/09, same tenant)
+
+These sections replace a first write-up of `probe_oneapi.py`. That write-up drew conclusions the run couldn't support. A re-check, then two reviews of every claim against the raw request log, corrected it.
+
+**Identities.**
+- **L** is the bridge's legacy API admin, a Super Admin.
+- **Z** is a ZIdentity API client (vanity domain on the production cloud). It gets its token from `<vanity>.zslogin.net/oauth2/v1/token`, with `audience` `https://api.zscaler.com`, and calls `https://api.zsapi.net/zia/api/v1`. The portal's Activation menu lists it as `oauth-<id>@<org>.zscalertwo.net`.
+- **H** is a portal admin who signs in through ZIdentity; it is neither L nor Z.
+
+**The probes.**
+- `probe_oneapi.py` ran 20:13–20:28 UTC.
+- `probe_activation_scope.py` run 1 (legs A, D, B and C) ran 23:18–23:54 UTC, with H's screenshots of the Activation menu.
+- Run 2 (Leg E) ended early on a dropped connection; run 3 (00:27–01:05 UTC) repeated it.
+
+Every write went to throwaway `ProbeTest-*` categories. Each run ended with the tenant `ACTIVE`, nothing pending and nothing left behind.
+
+**Zscaler's documentation** ("Saving and Activating Changes", read 2026-12-08) says:
+- with several admins editing, the service pushes the changes once all of them have activated;
+- an admin who activates while others are still editing shows "Activation queued", and a queued activation can't be canceled;
+- Force Activate (super and full admins, in the portal) pushes all saved changes at once;
+- an admin's saved changes are activated automatically after 30 minutes of inactivity (configurable in Advanced Settings) or on logout.
+
+### Sign-in and limits (OneAPI)
+
+| | Observed |
+|---|---|
+| Token | `expires_in` 86,399 s (24 h), `token_type` Bearer, no `scope`. A new token doesn't invalidate older ones: three tokens of the client all still worked after 12 minutes (Leg C). |
+| Cookies | The gateway set none, so the bridge can call it without a cookie jar. |
+| Rate limits | The gateway sends `x-ratelimit-limit: 5000, 5000;w=60` on ZIA calls. ZIA's own limits still apply behind it: `/status` gives 429 at 2 reads a second, `Rate Limit (2/SECOND) exceeded`, with a `Retry-After: 1` header. The token endpoint's header lists several 1-second windows (`100, 500;w=1, 100;w=1, 735;w=1`); they weren't tested. |
+| Bad or missing token | 401 `{"detail": "unauthorized", "type": "", "title": "", "status": ""}`, with no `WWW-Authenticate`. A token that has actually expired was not seen. |
+| Logout | There is none. |
+
+### The bridge's writes through the gateway (Z, on a throwaway category)
+
+| Call | Observed |
+|---|---|
+| ADD 1,000, ADD 5,000, REMOVE 5,000 | 200 in 5.5, 14.5 and 11.9 s; every response echoes the category, as on legacy |
+| REMOVE of an absent URL | 200 |
+| Full-replace PUT (the category as read, with `urls` changed) | 200; 1,002 → 12, exactly the list sent |
+| A URL with a scheme; an HTML entity | 400 `{"code":"INVALID_INPUT_ARGUMENT","message":"Invalid urls [<url>]"}` and 400 `…"URLs must not contain HTML content"`: the same messages as legacy |
+| `<script>` | 406 `{"message":"Request Rejected"}` (the legacy 406 body was never recorded) |
+| Over quota | 403 `{"code":"INVALID_OPERATION","message":"Exceeded the overall url limit of 25000. With the addition of 50 new urls, the url count would become 25040."}`: the text the bridge parses |
+| Quota after deleting a full category, before activating | Back at once: removals free quota immediately, as on legacy |
+| `/urlLookup` | 200; items have `url`, `urlClassifications` and `urlClassificationsWithSecurityAlert` |
+
+Not seen: a 429 on a PUT, and a gateway 429.
+
+### Pending changes and activation, across identities
+
+| Question | Observed | Where |
+|---|---|---|
+| Does `/status` show other identities' changes? | **Yes, for L and Z, both ways:** each read `PENDING` for the other's unactivated category and could see that category. A portal admin's changes are presumably covered too, untested. | probe_oneapi |
+| What does `INPROGRESS` mean? | **ZIA's "Activation queued".** L activated while Z had saved but unactivated changes. The answer was `INPROGRESS` in 0.2 s, the Activation menu listed L under Queued Activation and Z under Currently Editing, and `/status` stayed `PENDING` for 33 s. L was a Super Admin: an API activation is not a Force Activate. | A3, A4, P1 |
+| Are the queued admin's own changes live? | **No: held**, as documented. They go live with everyone else's when the queue is released. | A, D, B |
+| Does another admin's ordinary activation push the bridge's half-done changes? | **No.** With Z (the bridge) holding unactivated changes, L's activation was queued (A3); L's logout pushed nothing in 64 s (A6); H's portal Activate was queued (H shown as Queued, Z still Currently Editing) and pushed nothing in 64 s (D3, D4). Only Force Activate would. | A, D |
+| What releases a queued activation? | **The last editing admin activating.** Z's activation answered `ACTIVE` in 1.3 s (A7) and 1.9 s (D5), and everything queued went live with it, L's and H's changes included. | A7, D5 |
+| Does a logout cancel a queued activation? | **No.** L's activation survived its own logout and went live at A7. | A6, A7 |
+| Does an admin's session ending release the queue? | **Yes, for a legacy session.** L2, L's only session, saved a change and then sent nothing; Z's activation was queued behind it. 326–342 s after L2's last request (`apiSessionTimeout` 300), `/status` turned `ACTIVE`, and L2 then answered 401. L2's own changes were activated automatically, which released Z's. | Leg B |
+| Do OneAPI tokens expire like legacy sessions? | **No, within 12½ minutes.** ZB held a change, with one token idle from t=180 and the original token idle from t=360, and L3's session idle and expiring from t=0. `/status` stayed `PENDING` to t=750, through all three expiry windows. So another admin's session expiry didn't push it either (L3 had nothing pending). | Leg C |
+| Does an idle OneAPI client's change go live by itself? | **Yes, after about 30 minutes.** ZE saved a change, then no Z token sent anything while L read `/status` every 60 s. The reads were `PENDING` through 1,749 s and `ACTIVE` at 1,810 and 1,870 s, against `uiSessionTimeout` 1,800. Nothing went live at the 300 s API session timeout (run 2 also held it to 1,448 s). That fits the documented 30-minute inactivity rule; the client's timeout is presumably the configurable one in Advanced Settings, untested. | Leg E (runs 2, 3) |
+
+**This revises a legacy row.** "Session expiry activates? … The expiring session's own pending changes are not activated", above, was seen once, while another session of the same admin stayed alive. In Leg B the expiring session was the admin's only one, and its own changes were activated. That fits Zscaler's per-admin rule: the admin becomes inactive, or the session counts as logged out. With another live session, the admin isn't inactive.
+
+**Probe artefacts that affect no result:**
+- **Two needless activations as L.** A 429 on `/status` was taken for "not ACTIVE", so two leg-end checks made an activation as L when nothing was pending (23:23:53 and 23:34:40). The probe now retries a 429.
+- **No audit log.** `POST /auditlogEntryReport` with `startTime` and `endTime` answered 200. `GET /auditlogEntryReport` then never showed `COMPLETE`, and in run 3 it answered `RESOURCE_NOT_FOUND` "No Report to download". So this way of reading the audit log doesn't work, and the contamination check relied on H's screenshots instead. They listed only L, Z and H throughout.
+
+### Design consequences
+
+- **`INPROGRESS` means "queued", not done.** The bridge's changes aren't live until every other editing admin activates, logs out or goes idle. That's minutes for an API admin, documented as 30 minutes for a portal admin, or never while someone keeps editing. Fork PR #13 counts an activation only once `/status` shows `ACTIVE`: it keeps the run record, warns, and exits 1 otherwise. It also stops before writing when its first activation is queued.
+- **Logging out after a queued activation is harmless.** It cancels nothing and pushes nothing (A6).
+- **Other admins can't push the bridge's partial sync live** with Activate or logout, in either sign-in mode, as tested. Only Force Activate can. Add-first ordering covers that case and any automatic activation.
+- **The bridge's activation can't push other admins' unfinished edits.** It only releases activations they have already asked for. The stop on other admins' pending changes stays, for a different reason: the bridge's own changes would sit queued, not live.
+- **`activate_pending_changes` can't activate another admin's changes.** The bridge's activation is just queued behind them. The flag only matters for leftovers of the bridge's own admin, and in legacy mode those go live by themselves about 5 minutes after the session dies, when nobody else is editing.
+- **A run that dies mid-sync goes live by itself,** or joins the queue if others are editing. In legacy mode that's about 5–6 minutes after its session's last request; in OneAPI mode about 30 minutes after the client's last request. Add-first ordering is what keeps either safe. With nobody else editing, a crash's partial state goes live without anyone activating it, so the next run must expect to find it live, not pending: it then sees `ACTIVE` and drops its record, as designed.
+- **PR 2's tokens can be simple.** One token per run, and a new one on a 401. No keepalive is needed, and there are no cross-token hazards in the window tested.
