@@ -21,7 +21,35 @@ config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 cs_config = config['CROWDSTRIKE']
 cs_base_url = str(cs_config['base_url'])
-cs_indicator_type = str(cs_config['type']) if 'type' in cs_config else 'url'
+# The Falcon indicator types to pull ([CROWDSTRIKE] type): url, domain, or both.
+INDICATOR_TYPES = ("url", "domain")
+
+
+def indicator_types(raw):
+    """[CROWDSTRIKE] type as a tuple of indicator types, in INDICATOR_TYPES order.
+
+    raw - the setting's value: one type, or several separated by commas (url,domain);
+          missing or blank means url
+    raises: ValueError naming the setting, for a type the bridge can't push
+    """
+    names = {t.strip().lower() for t in str(raw or "").split(",") if t.strip()} or {"url"}
+    unknown = sorted(names - set(INDICATOR_TYPES))
+    if unknown:
+        raise ValueError(f"config.ini [CROWDSTRIKE] type must be url, domain or url,domain; got {raw!r}")
+    return tuple(t for t in INDICATOR_TYPES if t in names)
+
+
+def type_filter(types):
+    """The FQL for the types: type:'url' for one type, type:['url','domain'] for several.
+
+    One query returns both types newest first, and Next-Page keeps the list (tested live).
+    """
+    if len(types) == 1:
+        return f"type:'{types[0]}'"
+    return "type:[" + ",".join(f"'{t}'" for t in types) + "]"
+
+
+cs_indicator_types = indicator_types(cs_config.get('type'))
 limit = int(cs_config['limit']) if int(cs_config['limit']) <= 275000 else 275000
 dir = os.path.dirname(os.path.realpath(__file__))
 
@@ -304,7 +332,7 @@ def check_falcon(falcon):
              or (False, why not)
     """
     returned = falcon.command("QueryIntelIndicatorIds", parameters={
-        "limit": 1, "filter": f"type:'{cs_indicator_type}'+malicious_confidence:'high'"})
+        "limit": 1, "filter": f"{type_filter(cs_indicator_types)}+malicious_confidence:'high'"})
     status = returned.get("status_code")
     body = returned.get("body") or {}
     if status == 200:
@@ -358,7 +386,7 @@ def get_all_indicators(falcon):
     """
     current_page = datetime.datetime.now().timestamp()
     params = {"limit": 1000, "sort": "_marker.desc",
-              "filter": f"_marker:<='{current_page}'+type:'{cs_indicator_type}'+malicious_confidence:'high'"}
+              "filter": f"_marker:<='{current_page}'+{type_filter(cs_indicator_types)}+malicious_confidence:'high'"}
     indicators_list = []
     seen = set()
     failures = 0
@@ -405,6 +433,11 @@ def get_all_indicators(falcon):
             break
         params = _next_page_params(next_page)
 
-    logging.info(f"Total indicators retrieved: {len(indicators_list)}"
+    indicators_list = indicators_list[:limit]
+    by_type = ""
+    if len(cs_indicator_types) > 1:
+        counts = {t: sum(1 for i in indicators_list if i.startswith(t + "_")) for t in cs_indicator_types}
+        by_type = " (" + ", ".join(f"{n} {t}" for t, n in counts.items()) + ")"
+    logging.info(f"Total indicators retrieved: {len(indicators_list)}{by_type}"
                  + ("" if complete else " (pull ended early)"))
-    return indicators_list[:limit], complete
+    return indicators_list, complete

@@ -40,7 +40,7 @@ Most of the fields are self-explanatory, but be sure to put some thought into th
 | `secret` | Your Falcon API client secret |
 | `base_url` | Your Falcon API base URL (for example https://api.crowdstrike.com) |
 | `limit` | Required. Number of indicators to keep (the template has 10000). A value above 275,000 is read as 275,000 |
-| `type` | Optional. Type of Falcon indicators to pull: url (Default) or domain. A domain is pushed as its bare host, `evil.com`, which doesn't cover its subdomains. One run pulls one type. The template leaves it out |
+| `type` | Optional. Which Falcon indicators to pull: url (Default), domain, or url,domain. With url,domain, one query pulls both, newest first across both types, and they share `limit` and the category: how many of each make the newest `limit` depends on Falcon's recent updates. A domain is pushed as its bare host, `evil.com`, which doesn't cover its subdomains. Any other value stops the bridge at startup. The template leaves it out |
 
 **`[ZSCALER]`**
 
@@ -240,7 +240,7 @@ Run the container as a user that can write to `state/` and `logs/`. Run it with 
 
 # How a run works
 
-1. **Pull** up to `limit` high-confidence indicators from Falcon, newest first, before signing in to ZIA: a Falcon problem stops the run before anything changes in ZIA. The pull counts as complete only when it reaches `limit` or Falcon reports that nothing remains.
+1. **Pull** up to `limit` high-confidence indicators of the configured `type` (or types) from Falcon, newest first, before signing in to ZIA: a Falcon problem stops the run before anything changes in ZIA. The pull counts as complete only when it reaches `limit` or Falcon reports that nothing remains.
 2. **Check for pending changes.** If ZIA shows pending changes (any status but `ACTIVE`) that aren't left over from the bridge's own unfinished run, the bridge stops. It creates the category only when nothing else is pending. A just-created category, or an earlier run's leftovers, is activated at once, and the run waits (up to 30 seconds) for `/status` to show it, so the rest of the run is an ordinary one. If ZIA doesn't show `ACTIVE` by then (it queues an activation behind other admins' pending changes), the run stops before its first write. A run started within 5 minutes of one that stopped reads `/status` again 30 seconds later, since a write can take a few seconds to show.
 3. **Normalize** each indicator to one canonical entry, then merge duplicates:
    - An IP address becomes the bare IP, meant to block that server on every port.
