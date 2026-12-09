@@ -180,6 +180,8 @@ def test_the_admin_role_is_checked_where_it_can_be_read(monkeypatch, caplog, adm
     caplog.set_level("INFO")
     got, calls = preflight(monkeypatch, admins=admins, roles=roles)
     assert got == code and verdict in caplog.text
+    if verdict.startswith("SKIP"):
+        assert "Whether this admin may edit URL categories and activate" in caplog.text
     assert calls.count(("POST", "/authenticatedSession")) == 1, "a refused check must not sign in again"
 
 
