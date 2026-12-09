@@ -22,7 +22,6 @@ import intelbridge as ib
 import zscaler.zscaler as zs
 import test_preflight
 import test_update
-from fake_zia import FakeZia
 
 TOKEN_URL = "https://acme.zslogin.net/oauth2/v1/token"
 ONEAPI = "https://api.zsapi.net/zia/api/v1"

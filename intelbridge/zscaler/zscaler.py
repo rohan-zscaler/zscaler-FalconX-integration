@@ -654,7 +654,7 @@ def look_up_indicators(indicators, token):
                 time.sleep(LOOKUP_INTERVAL_SECONDS)
             response, token = _send("POST", url, headers, token, data=json.dumps(chunk))
             if response.status_code == 400:
-                logging.info(f"[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Pushing the chunk without a lookup.")
+                logging.info("[Zscaler API] 400 Bad Request: One or more indicators in this chunk are incompatible with the URL look-up API. Pushing the chunk without a lookup.")
                 progress = increment(progress, len(chunk))
                 continue  # not cached: looked up again next run
             try:
@@ -892,7 +892,7 @@ def save_changes(token, logout=True):
     returns: (activation response, current token, "ACTIVE" if ZIA showed it, else
               the last status /status showed)
     """
-    logging.info(f"[Zscaler API] Activating changes")
+    logging.info("[Zscaler API] Activating changes")
     status_url = f"{auth.zia_api_base}/status"
     save_url = f"{auth.zia_api_base}/status/activate"
     headers = {'content-type': "application/json",

@@ -4,7 +4,6 @@ Every request after a re-auth must carry the new cookie, and nothing may sign
 in more often than it has to: an extra live session that is later abandoned
 expires and, per the probes in scripts/FINDINGS.md, activates pending changes.
 """
-import json
 import logging
 
 import pytest

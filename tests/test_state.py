@@ -5,12 +5,9 @@ import os
 
 import pytest
 
-import intelbridge as ib
-from fake_zia import FakeZia
 from test_update import run, urls
 from util.util import config_flag
 from zscaler import lookup_cache, run_state
-import zscaler.zscaler as zs
 
 
 def test_a_failed_write_leaves_the_previous_record_and_no_temporary_file(monkeypatch, workdir):
@@ -119,7 +116,7 @@ def test_a_smaller_feed_needs_three_pulls_over_a_day(monkeypatch):
 
 def test_steady_small_pulls_are_accepted_even_when_they_take_longer_than_the_gap(monkeypatch):
     # Small pulls at 0 h, 30 h and 40 h: never more than 36 h apart, so they count.
-    current, small = urls(1000, "old"), urls(100, "new")
+    current = urls(1000, "old")
     run(monkeypatch, current, current)
     t0 = 2_000_000_000
     assert run_state.smaller_pull_accepted(24 * 3600, now=t0) is False

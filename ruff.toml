@@ -1,0 +1,6 @@
+# Lint for errors only, not style: syntax errors (E9) and pyflakes (F), such as
+# undefined names, unused imports and unused variables. CI runs `ruff check`.
+target-version = "py310"
+
+[lint]
+select = ["E9", "F"]

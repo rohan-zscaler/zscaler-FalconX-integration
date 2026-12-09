@@ -5,7 +5,6 @@ import re
 
 import pytest
 
-import intelbridge as ib
 import indicators.indicators as ind
 import zscaler.zscaler as zs
 from test_dry_run import changes, dry

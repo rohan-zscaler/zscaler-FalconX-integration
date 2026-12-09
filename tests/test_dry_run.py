@@ -10,7 +10,6 @@ New lookup verdicts are cached, as a real run caches them.
 import json
 
 import pytest
-import requests
 import responses
 
 import intelbridge as ib
