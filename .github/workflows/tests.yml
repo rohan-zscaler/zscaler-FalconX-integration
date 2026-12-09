@@ -14,16 +14,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pytest:
-    name: pytest (Python ${{ matrix.python-version }})
+  lint:
+    name: lint (ruff)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      # ruff from requirements-dev.txt, so CI and a local `ruff check` use one version.
+      - name: Install ruff
+        run: python -m pip install "$(grep '^ruff==' requirements-dev.txt)"
+      # Errors only (ruff.toml): syntax errors, undefined names, unused imports and variables.
+      - name: Lint
+        run: ruff check --output-format github
+
+  pytest:
+    name: pytest (Python ${{ matrix.python-version }}${{ matrix.suffix }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         # From the oldest version the README supports to the newest stable release.
-        # Linux only: the run lock needs fcntl.
+        # Linux and macOS only: the run lock needs fcntl. macOS runs one version,
+        # since the bridge is also run from a Mac.
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+            suffix: ", macOS"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

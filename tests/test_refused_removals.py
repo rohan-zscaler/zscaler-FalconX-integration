@@ -19,7 +19,7 @@ import requests
 import intelbridge as ib
 import zscaler.zscaler as zs
 from fake_zia import FakeZia
-from test_update import ids, run, urls
+from test_update import run, urls
 
 LEGACY = ["http://legacy.example.com/a",        # a scheme: 400 "Invalid urls [...]" names it
           "entity.example.com/a&amp;b",         # an entity: 400 "HTML content" names nothing

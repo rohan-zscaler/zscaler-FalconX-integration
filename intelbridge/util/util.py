@@ -422,8 +422,8 @@ def write_data(entry, deleted):
     """
     if READ_ONLY:
         return
-    new_indicators_data = f"logs/data_log/data_new"
-    deleted_indicators_data = f"logs/data_log/data_deleted"
+    new_indicators_data = "logs/data_log/data_new"
+    deleted_indicators_data = "logs/data_log/data_deleted"
     data_file = new_indicators_data if not deleted else deleted_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d-%H_%M_%S", time.gmtime()) +".log"
     with open(data_file, 'w', opener=_private) as f:
@@ -439,7 +439,7 @@ def write_rejected(message, entry):
     """
     if READ_ONLY:
         return
-    rejected_indicators_data = f"logs/rejected_log/data_rejected"
+    rejected_indicators_data = "logs/rejected_log/data_rejected"
     data_file = rejected_indicators_data
     data_file = data_file + "_" + time.strftime("%Y-%m-%d", time.gmtime()) +".log"
     with open(data_file, 'a', opener=_private) as f:
