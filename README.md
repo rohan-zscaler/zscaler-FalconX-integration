@@ -40,7 +40,7 @@ Most of the fields are self-explanatory, but be sure to put some thought into th
 | `secret` | Your Falcon API client secret |
 | `base_url` | Your Falcon API base URL (for example https://api.crowdstrike.com) |
 | `limit` | Required. Number of indicators to keep (the template has 10000). A value above 275,000 is read as 275,000 |
-| `type` | Optional. Type of Falcon indicators to pull: url (Default, the only type tested) or domain (untested). The template leaves it out |
+| `type` | Optional. Type of Falcon indicators to pull: url (Default) or domain. A domain is pushed as its bare host, `evil.com`, which doesn't cover its subdomains. One run pulls one type. The template leaves it out |
 
 **`[ZSCALER]`**
 
@@ -245,6 +245,7 @@ Run the container as a user that can write to `state/` and `logs/`. Run it with 
 3. **Normalize** each indicator to one canonical entry, then merge duplicates:
    - An IP address becomes the bare IP, meant to block that server on every port.
    - A domain URL becomes host/path?query, without scheme, credentials, port or fragment.
+   - A domain indicator (`type = domain`) becomes its bare host, under the same rules as a URL's host. Subdomains are not added. A URL and a domain indicator for the same host become one entry.
    - Everything is lower case, as ZIA's URL format guidelines require.
    - As browsers do: a backslash before the query is read as `/`, tabs and newlines are removed, `.`/`..` segments (also `%2e`) are resolved, and `host?q` becomes `host/?q`.
    - Non-ASCII hosts become punycode; non-ASCII and other unsafe characters in paths and queries are percent-encoded (a few that browsers send as they are, such as `[` and `|`, are encoded too).
