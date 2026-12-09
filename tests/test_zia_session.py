@@ -55,7 +55,7 @@ def test_activation_with_an_ended_session_signs_in_once_and_uses_it_for_everythi
     responses.add(responses.GET, STATUS, json={"status": "PENDING"})
     responses.add(responses.POST, ACTIVATE, json={"status": "ACTIVE"})
     responses.add(responses.DELETE, AUTH, status=200)
-    assert zs.save_changes("expired") == ({"status": "ACTIVE"}, "fresh")
+    assert zs.save_changes("expired") == ({"status": "ACTIVE"}, "fresh", "ACTIVE")
     assert len(sign_ins()) == 1
     after = [c for c in responses.calls[2:]]
     assert [c.request.method for c in after] == ["GET", "POST", "DELETE"]
