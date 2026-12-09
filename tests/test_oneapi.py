@@ -291,6 +291,8 @@ def test_preflight_names_the_api_client_and_skips_the_admin_role(monkeypatch, on
     assert code == 0
     assert "PASS ZIA sign-in: API client ****6789 (token from acme.zslogin.net) at api.zsapi.net" in caplog.text
     assert "SKIP ZIA admin role: not checked for a ZIdentity API client" in caplog.text
+    assert "Whether this API client may edit URL categories and activate" in caplog.text
+    assert "this admin" not in caplog.text
     assert not any(path in ("/adminUsers", "/adminRoles/lite") for _, path in calls)
     assert not any(method == "DELETE" for method, _ in calls), "no session to end"
     assert CLIENT_ID not in caplog.text and SECRET not in caplog.text

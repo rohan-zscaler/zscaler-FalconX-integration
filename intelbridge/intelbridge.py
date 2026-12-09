@@ -806,7 +806,8 @@ class IntelBridge():
             except Exception as err:
                 role, why = None, f"{type(err).__name__}: {err}"
         if role is None:
-            report("SKIP", "ZIA admin role", f"{why}. Whether this admin may edit URL categories and activate "
+            who = "this admin" if auth.HAS_SESSION else "this API client"
+            report("SKIP", "ZIA admin role", f"{why}. Whether {who} may edit URL categories and activate "
                    f"shows only when a run writes")
         elif role.get('isAuditor') or role.get('adminIsAuditor'):
             report("FAIL", "ZIA admin role", f"{role.get('name')} is an auditor role, which can't change anything")
