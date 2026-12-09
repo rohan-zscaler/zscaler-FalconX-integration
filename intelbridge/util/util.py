@@ -25,7 +25,7 @@ SENSITIVE_HEADERS = frozenset({
 # JSON / form / query field names (lower-case) whose values must never be logged.
 SENSITIVE_FIELDS = frozenset({
     "password", "apikey", "api_key", "token", "access_token", "refresh_token",
-    "secret", "client_secret", "jsessionid", "username",
+    "secret", "client_secret", "client_id", "jsessionid", "username",
 })
 # Shown in place of the hidden part of an identifier (masked()).
 MASK = "****"

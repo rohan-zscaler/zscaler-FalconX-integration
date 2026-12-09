@@ -20,12 +20,18 @@ from conftest import ZIA
 from fake_zia import FakeZia
 from zscaler.sync import newest_that_fit, plan_sync
 
-PUT = f"{ZIA}/api/v1/urlCategories/CUSTOM_01"
-AUTH = f"{ZIA}/api/v1/authenticatedSession"
-STATUS = f"{ZIA}/api/v1/status"
-ACTIVATE = f"{ZIA}/api/v1/status/activate"
-LOOKUP = f"{ZIA}/api/v1/urlLookup"
-QUOTA = f"{ZIA}/api/v1/urlCategories/urlQuota"
+API = f"{ZIA}/api/v1"
+PUT = f"{API}/urlCategories/CUSTOM_01"
+AUTH = f"{API}/authenticatedSession"
+STATUS = f"{API}/status"
+ACTIVATE = f"{API}/status/activate"
+LOOKUP = f"{API}/urlLookup"
+QUOTA = f"{API}/urlCategories/urlQuota"
+
+
+def credential(request):
+    """How a request authenticated: its session cookie, or its OneAPI bearer token."""
+    return request.headers.get("cookie") or request.headers.get("Authorization")
 
 
 def urls(n, tag):
@@ -50,7 +56,7 @@ class Tenant:
     them live, which ZIA didn't do for a queued activation; no test relies on it).
     """
 
-    def __init__(self, rsps, fake, flagged=(), before_put=None, pending=False, hold=0):
+    def __init__(self, rsps, fake, flagged=(), before_put=None, pending=False, hold=0, api=API):
         self.fake, self.events, self.removed_ever = fake, [], set()
         self.live = set(fake.stored)
         self.flagged = set(flagged)
@@ -60,7 +66,7 @@ class Tenant:
         def put(request):
             action = ("REMOVE" if "REMOVE_FROM_LIST" in request.url else
                       "ADD" if "ADD_TO_LIST" in request.url else "REPLACE")
-            self.events.append((action, request.headers.get("cookie")))
+            self.events.append((action, credential(request)))
             if action == "REMOVE":
                 self.removed_ever |= set(json.loads(request.body)["urls"])
             before = set(fake.stored)
@@ -94,7 +100,7 @@ class Tenant:
             return 200, {}, json.dumps({"uniqueUrlsProvisioned": used, "remainingUrlsQuota": fake.quota - used})
 
         def activate(request):
-            self.events.append(("ACTIVATE", request.headers.get("cookie")))
+            self.events.append(("ACTIVATE", credential(request)))
             if self.hold:
                 self.in_progress = self.hold
                 return 200, {}, json.dumps({"status": "INPROGRESS"})
@@ -106,20 +112,20 @@ class Tenant:
             return 200, {}, json.dumps(fake.category())
 
         def logout(request):
-            self.events.append(("LOGOUT", request.headers.get("cookie")))
+            self.events.append(("LOGOUT", credential(request)))
             if self.pending:
-                self.events.append(("LOGOUT-ACTIVATED", request.headers.get("cookie")))
+                self.events.append(("LOGOUT-ACTIVATED", credential(request)))
                 self.live = set(fake.stored)
                 self.pending = False
             return 200, {}, "{}"
 
-        rsps.add_callback(responses.PUT, PUT, callback=put)
-        rsps.add_callback(responses.GET, PUT, callback=read)
-        rsps.add_callback(responses.POST, LOOKUP, callback=lookup)
-        rsps.add_callback(responses.GET, QUOTA, callback=quota)
-        rsps.add_callback(responses.GET, STATUS, callback=status)
-        rsps.add_callback(responses.POST, ACTIVATE, callback=activate)
-        rsps.add_callback(responses.DELETE, AUTH, callback=logout)
+        rsps.add_callback(responses.PUT, f"{api}/urlCategories/CUSTOM_01", callback=put)
+        rsps.add_callback(responses.GET, f"{api}/urlCategories/CUSTOM_01", callback=read)
+        rsps.add_callback(responses.POST, f"{api}/urlLookup", callback=lookup)
+        rsps.add_callback(responses.GET, f"{api}/urlCategories/urlQuota", callback=quota)
+        rsps.add_callback(responses.GET, f"{api}/status", callback=status)
+        rsps.add_callback(responses.POST, f"{api}/status/activate", callback=activate)
+        rsps.add_callback(responses.DELETE, f"{api}/authenticatedSession", callback=logout)
 
     def actions(self):
         return [e[0] for e in self.events if e[0] not in ("LOOKUP", "LOGOUT")]
@@ -130,10 +136,13 @@ class Tenant:
 
 
 def run(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), before_put=None, has_seed=True,
-        feed_ids=None, pending_at_start=False, hold=0):
+        feed_ids=None, pending_at_start=False, hold=0, api=API, sign_in=None, zs_token="live"):
     """Run one etl_loop (disable_loop=1) and return (tenant, exit code).
 
-    tenant.requests lists every request the run sent, as (method, path).
+    api is the ZIA API base the fake tenant answers at; sign_in(rsps) mocks the
+    sign-in (default: a legacy session); zs_token is the token the run starts with
+    (None: it signs in after the Falcon pull). tenant.requests lists every request
+    the run sent, as (method, path); tenant.calls holds the calls themselves.
     """
     fake = fake or FakeZia(stored=set(current) | ({zs.SEED_URL} if has_seed else set()))
     category = {"id": "CUSTOM_01", "content": {"urls": list(current), "dbCategorizedUrls": [], "has_seed": has_seed}}
@@ -142,13 +151,18 @@ def run(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), bef
     monkeypatch.setattr(ib, "validate_category", lambda token, create=True: (category, token))
     monkeypatch.setattr(ib.IntelBridge, "pull", lambda self, falcon, deleted: (pulled, complete))
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        tenant = Tenant(rsps, fake, flagged=flagged, before_put=before_put, pending=pending_at_start, hold=hold)
-        rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
+        tenant = Tenant(rsps, fake, flagged=flagged, before_put=before_put, pending=pending_at_start, hold=hold,
+                        api=api)
+        if sign_in:
+            sign_in(rsps)
+        else:
+            rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
         try:
             with pytest.raises(SystemExit) as exit_info:
-                ib.IntelBridge().etl_loop(None, "live", False, 1)
+                ib.IntelBridge().etl_loop(None, zs_token, False, 1)
         finally:
             tenant.requests = [(c.request.method, urlsplit(c.request.url).path) for c in rsps.calls]
+            tenant.calls = list(rsps.calls)
         tenant.sign_ins = [c for c in rsps.calls if c.request.method == "POST" and c.request.url == AUTH]
     return tenant, exit_info.value.code
 

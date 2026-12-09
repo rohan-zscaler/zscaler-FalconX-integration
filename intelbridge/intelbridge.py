@@ -36,8 +36,8 @@ from zscaler import run_state
 import util.util as utils
 import auth.auth as auth
 from auth.auth import cs_auth, zs_logout
-from auth.auth import zs_auth, zs_username
-from util.util import config_flag, convert, masked, next_hour, write_rejected
+from auth.auth import zs_auth
+from util.util import config_flag, convert, next_hour, write_rejected
 
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
@@ -299,9 +299,11 @@ class IntelBridge():
             # check below wait 30 s for changes that aren't there.
             run_state.mark_finished()
             # The lookups can take hours, and someone may have started editing as
-            # this admin meanwhile: a logout would activate their changes.
-            status, token = self._status_before_logout(token)
-            self._log_out_if_nothing_pending(token, status, "Run")
+            # this admin meanwhile: a logout would activate their changes. (OneAPI
+            # has no session to end.)
+            if auth.HAS_SESSION:
+                status, token = self._status_before_logout(token)
+                self._log_out_if_nothing_pending(token, status, "Run")
         return added, removed, degraded, token
 
     def etl_loop(self, falcon, zs_token, deleted, loop):
@@ -570,15 +572,18 @@ class IntelBridge():
                 status, token = get_status(token)
             return status, token
         except Exception as err:
-            logging.warning(f"[Zscaler API] Could not read /status before logging out ({err}).")
+            logging.warning(f"[Zscaler API] Could not read /status ({err}).")
             return None, token
 
     def _log_out_if_nothing_pending(self, token, status, who):
         """End the session only if /status (from _status_before_logout) showed ACTIVE.
 
         A logout activates every pending change of this admin, so with changes
-        pending, or /status unknown, the session is left to expire instead.
+        pending, or /status unknown, the session is left to expire instead. With
+        OneAPI there is no session, so nothing is sent.
         """
+        if not auth.HAS_SESSION:
+            return
         if status != "ACTIVE":
             logging.info(f"{who}: not logging out, since a logout would activate pending changes "
                          f"(/status: {status or 'unreadable'}); the session expires on its own.")
@@ -737,11 +742,11 @@ class IntelBridge():
         try:
             token = zs_auth()
         except Exception as err:
-            report("FAIL", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}: {type(err).__name__}: {err}")
+            report("FAIL", "ZIA sign-in", f"{auth.signed_in_as()} at {auth.zia_host}: {type(err).__name__}: {err}")
             for what in ("ZIA /status", "category", "URL quota", "URL lookup", "ZIA admin role"):
-                report("SKIP", what, "needs a ZIA session")
+                report("SKIP", what, "needs a ZIA sign-in")
             return
-        report("PASS", "ZIA sign-in", f"{masked(zs_username)} at {zia.zs_hostname}")
+        report("PASS", "ZIA sign-in", f"{auth.signed_in_as()} at {auth.zia_host}")
         status = None
         try:
             status, token = get_status(token)
@@ -791,10 +796,15 @@ class IntelBridge():
                     report("FAIL", "URL lookup", f"POST /urlLookup answered HTTP {code}")
             except Exception as err:
                 report("FAIL", "URL lookup", f"{type(err).__name__}: {err}")
-        try:
-            role, why = read_admin_role(token, zs_username)
-        except Exception as err:
-            role, why = None, f"{type(err).__name__}: {err}"
+        if not auth.HAS_SESSION:
+            # The check finds the admin in GET /adminUsers by its login name; an API
+            # client signs in with none, and its ZIA role is set on the client in ZIdentity.
+            role, why = None, "not checked for a ZIdentity API client, whose ZIA role is set on the client in ZIdentity"
+        else:
+            try:
+                role, why = read_admin_role(token, auth.zs_username)
+            except Exception as err:
+                role, why = None, f"{type(err).__name__}: {err}"
         if role is None:
             report("SKIP", "ZIA admin role", f"{why}. Whether this admin may edit URL categories and activate "
                    f"shows only when a run writes")
@@ -809,8 +819,9 @@ class IntelBridge():
                    f"editing URL categories may need READ_WRITE")
         else:
             report("PASS", "ZIA admin role", f"{role.get('name')}, policy access {role['policyAccess']}")
-        status, token = self._status_before_logout(token)
-        self._log_out_if_nothing_pending(token, status, "Preflight")
+        if auth.HAS_SESSION:
+            status, token = self._status_before_logout(token)
+            self._log_out_if_nothing_pending(token, status, "Preflight")
 
     def _wait_for_active(self, token):
         """Wait, up to STATUS_LAG_SECONDS, for /status to show an activation.
@@ -834,11 +845,15 @@ class IntelBridge():
             "portal, another API client, or a bridge run that stopped more than "
             f"{run_state.MAX_UNFINISHED_AGE_SECONDS // 86400} days ago). The bridge is not changing or "
             "activating anything now. Activate or discard those changes in the ZIA Admin Portal, or, if "
-            "this ZIA admin is used only by the bridge, set [ZSCALER] activate_pending_changes = true "
+            f"this {'ZIA admin' if auth.HAS_SESSION else 'API client'} is used only by the bridge, set "
+            "[ZSCALER] activate_pending_changes = true "
             "(and restart the bridge if it is looping). "
-            "This cannot fully protect those changes: in tests, when a session of an admin ended "
-            "(logout, and apparently expiry), ZIA activated that admin's other live sessions' pending "
-            "changes, and this run's own session will expire. Give the bridge its own ZIA admin.")
+            + ("This cannot fully protect those changes: in tests, when a session of an admin ended "
+               "(logout, and apparently expiry), ZIA activated that admin's other live sessions' pending "
+               "changes, and this run's own session will expire. Give the bridge its own ZIA admin."
+               if auth.HAS_SESSION else
+               "With OneAPI the bridge has no session, so stopping doesn't log out onto those changes. "
+               "Give the bridge its own API client."))
         return self._stopped()
 
     def stop_for_held_activation(self, deleted, loop, status, created):

@@ -122,7 +122,7 @@ def test_no_replace_is_sent_for_a_category_without_the_seed():
     # A run restores a missing seed before it removes anything, so only a seed lost
     # meanwhile reaches replace_without (test_a_seed_missing_at_replace_time_...).
     import responses
-    category_url = f"{zs.zs_hostname}/api/v1/urlCategories/CUSTOM_01"
+    category_url = f"{zs.auth.zia_api_base}/urlCategories/CUSTOM_01"
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
         rsps.add(responses.GET, category_url, json={"id": "CUSTOM_01", "urls": ["a.example.com"] + LEGACY})
         result = zs.replace_without("t", "CUSTOM_01", LEGACY)
@@ -253,7 +253,7 @@ def test_a_replace_that_zia_ignores_is_reported_not_counted(monkeypatch, caplog)
 ])
 def test_replace_without_never_drops_the_seed_and_sends_nothing_needless(drop, sent):
     import responses
-    category_url = f"{zs.zs_hostname}/api/v1/urlCategories/CUSTOM_01"
+    category_url = f"{zs.auth.zia_api_base}/urlCategories/CUSTOM_01"
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
         rsps.add(responses.GET, category_url, json={"id": "CUSTOM_01", "urls": [zs.SEED_URL, "a.example.com",
                                                                                "x.example.com"]})

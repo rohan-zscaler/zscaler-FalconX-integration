@@ -17,7 +17,7 @@ import intelbridge as ib
 import zscaler.zscaler as zs
 from conftest import ZIA
 from fake_zia import FakeZia
-from test_update import AUTH, Tenant, ids, run, urls
+from test_update import API, AUTH, Tenant, ids, run, urls
 from zscaler import run_state
 
 LITE = f"{ZIA}/api/v1/urlCategories/lite"
@@ -33,14 +33,22 @@ def snapshot(workdir):
 
 
 def dry(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), has_seed=True,
-        pending_at_start=False, exists=True, feed_ids=None, hold=0):
-    """One `--dry-run`, with the real validate_category. returns: (tenant, exit code)"""
+        pending_at_start=False, exists=True, feed_ids=None, hold=0, api=API, sign_in=None):
+    """One `--dry-run`, with the real validate_category.
+
+    api is the ZIA API base the fakes answer at; sign_in(rsps) mocks the sign-in
+    (default: a legacy session). tenant.calls holds every request made.
+    returns: (tenant, exit code)
+    """
     fake = fake or FakeZia(stored=set(current) | ({zs.SEED_URL} if has_seed else set()))
     pulled = feed_ids if feed_ids is not None else ids(feed)
     monkeypatch.setattr(ib.IntelBridge, "pull", lambda self, falcon, deleted: (pulled, complete))
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        tenant = Tenant(rsps, fake, flagged=flagged, pending=pending_at_start, hold=hold)
-        rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
+        tenant = Tenant(rsps, fake, flagged=flagged, pending=pending_at_start, hold=hold, api=api)
+        if sign_in:
+            sign_in(rsps)
+        else:
+            rsps.add(responses.POST, AUTH, json={}, headers={"Set-Cookie": "JSESSIONID=fresh; Path=/"})
 
         def lite(request):
             return 200, {}, json.dumps([{"id": "CUSTOM_01", "configuredName": "CrowdStrike"}] if exists else [])
@@ -48,10 +56,13 @@ def dry(monkeypatch, current, feed=(), complete=True, fake=None, flagged=(), has
         def create(request):
             tenant.events.append(("CREATE", None))
             return 200, {}, json.dumps({"id": "CUSTOM_01", "urls": [zs.SEED_URL]})
-        rsps.add_callback(responses.GET, LITE, callback=lite)
-        rsps.add_callback(responses.POST, CREATE, callback=create)
-        with pytest.raises(SystemExit) as exit_info:
-            ib.IntelBridge(dry_run=True).start()
+        rsps.add_callback(responses.GET, f"{api}/urlCategories/lite", callback=lite)
+        rsps.add_callback(responses.POST, f"{api}/urlCategories", callback=create)
+        try:
+            with pytest.raises(SystemExit) as exit_info:
+                ib.IntelBridge(dry_run=True).start()
+        finally:
+            tenant.calls = list(rsps.calls)
     assert not zs.READ_ONLY and not run_state.READ_ONLY, "the switches are reset when it ends"
     return tenant, exit_info.value.code
 

@@ -41,10 +41,11 @@ type=Type of indicators to push (ex: url, domain Default url)
 base_url=Your Falcon API Base URL (ex: https://api.crowdstrike.com)
 limit=Number of indicators to maintain (Max: 275,000; required; the template uses 10000)
 [ZSCALER]
-hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https://zsapi.zscalerthree.net))
-username=Your ZIA Username
-password=Your ZIA Password
-token=Your ZIA API token
+auth_method=Optional. How the bridge signs in to ZIA: legacy (Default), with the four settings below, or zidentity, with a ZIdentity API client in [ZIDENTITY] (see below)
+hostname=Your zscaler Hostname (Hostname only requires the base URL (i.e. https://zsapi.zscalerthree.net)) (legacy only)
+username=Your ZIA Username (legacy only)
+password=Your ZIA Password (legacy only)
+token=Your ZIA API token (legacy only)
 category_name=Optional. Name of the custom URL category the bridge keeps (Default CrowdStrike); see below before changing it
 lookup_interval=Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour)
 lookup_cache_days=Optional. Days to remember each URL lookup result (Default 7; 0 turns the cache off)
@@ -59,9 +60,31 @@ connect_timeout=Seconds allowed to establish a connection (Default 10)
 read_timeout=Seconds allowed to wait for a response (Default 120)
 max_retries=Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon; 0 disables retrying (Default 5)
 retry_backoff=Seconds before the first retry; the wait doubles on each retry (Default 30)
+[ZIDENTITY]
+vanity_domain=Only with auth_method=zidentity. The first part of your ZIdentity sign-in address: for https://acme.zslogin.net, acme
+client_id=Only with auth_method=zidentity. The API client's ID
+client_secret=Only with auth_method=zidentity. The API client's secret
+cloud=Optional. The ZIdentity cloud, not your ZIA cloud: leave it blank (production, Default) unless your ZIdentity address is on zsloginbeta.net, then beta (its addresses follow the same pattern; untested). For any other address, set token_url and api_base
+token_url=Optional. Overrides the token endpoint (Default https://<vanity_domain>.zslogin.net/oauth2/v1/token)
+api_base=Optional. Overrides the OneAPI gateway, as https://host with nothing after it (Default https://api.zsapi.net)
 ```
 
 **`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, a `CrowdStrike` category left by an older version of the bridge is used as before.
+
+### Signing in with ZIdentity (OneAPI)
+
+With `auth_method=zidentity`, the bridge signs in as a ZIdentity API client instead of a ZIA admin, and calls ZIA through Zscaler's OneAPI gateway. To set it up:
+1. In the ZIdentity Admin Portal, under Integration > API Clients, add an API client with client-secret authentication.
+2. Give it access to your ZIA tenant, with an admin role that can edit URL categories and activate changes.
+3. Copy the secret when it is shown: it is shown only once. Put the client's ID and secret in `[ZIDENTITY]`, with your vanity domain, and set `auth_method=zidentity`. The `[ZSCALER]` `hostname`, `username`, `password` and `token` are then not used.
+
+Each run gets one access token (valid for 24 hours on the tenant tested) and gets a new one only if ZIA refuses it. What differs from legacy sign-in, as tested on a ZIA tenant (December 2026):
+- There is no session: the bridge never logs out. In the portal's Activation menu, the client is listed as an admin named `oauth-…`.
+- Changes the client saved go live when it activates them, or automatically after about 30 minutes without a request from it: seen once, between 1,750 and 1,810 seconds, on a tenant whose UI session timeout is 1,800 seconds. Zscaler documents an admin's saved changes being activated after 30 minutes of inactivity, configurable in Advanced Settings.
+- In tests, another admin's Activate (in the portal or through the API) and a legacy admin's logout didn't take them live: those activations were queued behind them. Zscaler documents Force Activate, for super and full admins in the portal, as pushing everything at once; it wasn't tried.
+- `--preflight` can't read the client's role through the ZIA API, so that check is SKIP.
+
+Give the bridge an API client of its own: anything else that signs in with the same client edits as the same admin.
 
 The `[HTTP]` section is optional: if it, or any value in it, is missing, the defaults above are used, so existing config files keep working. Invalid values (for example a negative timeout) stop the Intel Bridge at startup with a message naming the setting. With the defaults, a request that keeps failing is retried after 30, 60, 120, 240 and 480 seconds before the run stops with an error.
 # Running the Integration
@@ -83,9 +106,9 @@ A preflight checks what a run depends on and writes nothing. Each check is logge
 - the category exists (or the first run will create it), and a `category_name` doesn't name someone else's category;
 - the URL quota can be read, and has room for `limit` indicators;
 - `/urlLookup` answers, when runs make lookups;
-- the ZIA admin's role, where the admin may read administrator management (`/adminUsers`, `/adminRoles/lite`): an auditor role fails, policy access other than `READ_WRITE` is a warning, and a reply that doesn't show the role's permissions is SKIP. On the tenant tested, `/adminRoles/lite` returned the role's name but not its permissions, so expect SKIP. Whether the admin may edit URL categories and activate can't be checked without writing, so a real run shows that.
+- the ZIA admin's role, where the admin may read administrator management (`/adminUsers`, `/adminRoles/lite`): an auditor role fails, policy access other than `READ_WRITE` is a warning, and a reply that doesn't show the role's permissions is SKIP. On the tenant tested, `/adminRoles/lite` returned the role's name but not its permissions, so expect SKIP. With `auth_method=zidentity` it is always SKIP: an API client's role is set in ZIdentity and doesn't show through the ZIA API. Whether the admin may edit URL categories and activate can't be checked without writing, so a real run shows that.
 
-It exits with status 1 if any check failed, 75 if another run holds the lock, and 0 otherwise. It takes the lock like a run; if it can't create `state/lock`, it fails at once, without signing in to ZIA. It writes nothing to ZIA, to `state/` or to the rejected and data logs: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. At the end it reads `/status` again, and logs out only if nothing is pending, since a logout would activate pending changes; otherwise it leaves its session to expire. Each ZIA request is sent once, without the retries and new sessions a run uses: a check that keeps failing fails in seconds and leaves no extra sessions behind. A 429 is still waited out, and a `/urlLookup` that is rate limited or unavailable is a warning, since a run waits or retries.
+It exits with status 1 if any check failed, 75 if another run holds the lock, and 0 otherwise. It takes the lock like a run; if it can't create `state/lock`, it fails at once, without signing in to ZIA. It writes nothing to ZIA, to `state/` or to the rejected and data logs: every ZIA request but a read, a URL lookup, signing in and signing out is refused before it is sent. At the end it reads `/status` again, and logs out only if nothing is pending, since a logout would activate pending changes; otherwise it leaves its session to expire. (With `auth_method=zidentity` there is no session to end.) Each ZIA request is sent once, without the retries and new sessions a run uses: a check that keeps failing fails in seconds and leaves no extra sessions behind. A 429 is still waited out, and a `/urlLookup` that is rate limited or unavailable is a warning, since a run waits or retries.
 
 ## Dry run
 ```bash
@@ -113,7 +136,7 @@ Run it from the directory that holds `config.ini` (under cron, `cd` there first)
 
 Deleting `lookup_cache.json` or `last_run.json` is safe; the next run looks indicators up again, or compares what the category would hold with what it holds now. Don't delete `run_state.json` while ZIA shows pending changes: it's how the next run recognizes them as the bridge's own (it checks that some of the writes it describes show in the category), so it can activate them. It is trusted for 2 days; after that, pending changes are treated as someone else's.
 
-**Use a dedicated ZIA admin for the bridge.** An activation that ZIA shows as `ACTIVE` pushes live at least all of that admin's pending changes. In tests, ending one of the admin's sessions also activated the admin's other live sessions' pending changes; this was seen for logout, and apparently for expiry too. On the tenant tested, `/status` also showed another identity's pending changes (an API client's to the admin, and the other way round), so the bridge's check sees them. While another identity has saved changes it hasn't activated, ZIA queues an activation: it answers `INPROGRESS` ("Activation queued" in the portal), and nothing goes live until every admin with saved changes activates, or their sessions end by logout or inactivity (Zscaler's "Saving and Activating Changes", and seen on the tenant tested). Until ZIA shows `ACTIVE`, the bridge keeps `run_state.json` and logs a warning. If people use the bridge's admin account in the portal, their unfinished edits can go live together with the bridge's changes. The bridge stops when it sees pending changes it didn't make (`activate_pending_changes`): at the start, and again before its first write. It doesn't log out onto them: a run that stops, or that had nothing to change and finds changes pending at its end (someone started editing during its lookups, which can take hours at a high `limit`), leaves its session to expire. Expiry apparently activates them too, so this can't fully protect them. Nor can it tell its leftovers apart from changes made on top of them: if an admin activates a stopped run's changes and starts other edits before the bridge runs again, the next run activates those edits too.
+**Use a dedicated ZIA admin for the bridge.** An activation that ZIA shows as `ACTIVE` pushes live at least all of that admin's pending changes. In tests, ending one of the admin's sessions also activated the admin's other live sessions' pending changes; this was seen for logout, and apparently for expiry too. On the tenant tested, `/status` also showed another identity's pending changes (an API client's to the admin, and the other way round), so the bridge's check sees them. While another identity has saved changes it hasn't activated, ZIA queues an activation: it answers `INPROGRESS` ("Activation queued" in the portal), and nothing goes live until every admin with saved changes activates, or their sessions end by logout or inactivity (Zscaler's "Saving and Activating Changes", and seen on the tenant tested). Until ZIA shows `ACTIVE`, the bridge keeps `run_state.json` and logs a warning. If people use the bridge's admin account in the portal, their unfinished edits can go live together with the bridge's changes. The bridge stops when it sees pending changes it didn't make (`activate_pending_changes`): at the start, and again before its first write. It doesn't log out onto them: a run that stops, or that had nothing to change and finds changes pending at its end (someone started editing during its lookups, which can take hours at a high `limit`), leaves its session to expire. Expiry apparently activates them too, so this can't fully protect them. Nor can it tell its leftovers apart from changes made on top of them: if an admin activates a stopped run's changes and starts other edits before the bridge runs again, the next run activates those edits too. With `auth_method=zidentity`, the same applies to the bridge's API client: give it a client of its own.
 
 ## Exit status
 With `disable_loop=1`, the process exits with status 0 after a clean run and with status 1 when:
@@ -134,7 +157,7 @@ Stale entries that ZIA refuses to remove, and that a full replace of the categor
 `--preflight` and `--dry-run` have exit statuses of their own; see above.
 
 ## Deploying
-**Don't restart a failed run at once.** When a run fails, its ZIA session stays open until the tenant's API session timeout ends it (`apiSessionTimeout` in ZIA's advanced settings; 300 seconds of inactivity on the tenant tested). When it expires, ZIA activates the pending changes of the admin's other live sessions. A run started in the meantime would have its half-made changes activated mid-run. Every step of a run is safe to activate, so this costs no coverage, but it is an activation at a moment nobody chose. So don't let a supervisor restart the bridge right after a failure (systemd `Restart=` without a long `RestartSec=`, a container restart policy). Schedule single runs instead, or use looping mode, which waits an hour after a failed cycle. A schedule makes this unlikely, not impossible: a run that fails within the session timeout before the next scheduled start still leaves its session open into that run.
+**Don't restart a failed run at once.** With `auth_method=zidentity` there is no session, but the same advice applies: whether the 30-minute rule above counts per token or per client wasn't tested, and if it counts per token, a failed run's idle token could activate a run started within 30 minutes of it mid-run. With legacy sign-in: when a run fails, its ZIA session stays open until the tenant's API session timeout ends it (`apiSessionTimeout` in ZIA's advanced settings; 300 seconds of inactivity on the tenant tested). When it expires, ZIA activates the pending changes of the admin's other live sessions. A run started in the meantime would have its half-made changes activated mid-run. Every step of a run is safe to activate, so this costs no coverage, but it is an activation at a moment nobody chose. So don't let a supervisor restart the bridge right after a failure (systemd `Restart=` without a long `RestartSec=`, a container restart policy). Schedule single runs instead, or use looping mode, which waits an hour after a failed cycle. A schedule makes this unlikely, not impossible: a run that fails within the session timeout before the next scheduled start still leaves its session open into that run.
 
 **cron.** Set `[CHRON] disable_loop=1`, `cd` to the directory that holds `config.ini` (`logs/` and `state/` are found relative to it), and treat exit status 75 as success: it means the previous run is still going, which a long first run can be. For example, every hour:
 ```
@@ -235,6 +258,7 @@ Adding before removing means that when the first run after an upgrade rewrites e
 - **Looping waits 12 hours between cycles.** It used to wait 16.7 minutes.
 - **Better filtering.** Private-address filtering uses the real RFC 1918 ranges. Non-ASCII hosts are converted to punycode and non-ASCII paths are percent-encoded, instead of being silently stripped.
 - **Runs can't overlap, and a failed run leaves nothing half-done pending.** A lock in `state/` is taken before signing in. A run that fails part way activates what it has changed so far (every step of the sync is safe to activate). If it can't, or it is killed, it leaves a record, so the next run recognizes the pending changes as its own and activates them first. When the quota is full this can briefly make fewer indicators live: retired ones are gone before their replacements are added.
+- **Sign in with ZIdentity (OneAPI).** `auth_method=zidentity` signs in as a ZIdentity API client and calls ZIA through the OneAPI gateway; legacy sign-in stays the default.
 - **Falcon is pulled before ZIA is touched.** A wrong Falcon secret or a missing scope no longer leaves a half-created category behind.
 
 **Upgrade notes**
