@@ -76,7 +76,7 @@ def test_flags_read_true_or_false_and_blank_means_the_default(raw, value):
 
 
 def test_a_bad_flag_names_its_key():
-    with pytest.raises(ValueError, match=r"\[ZSCALER\] skip_zscaler_flagged must be true or false; got 'maybe'"):
+    with pytest.raises(ValueError, match=r"\[ZSCALER\] skip_zscaler_flagged must be true or false$"):
         config_flag({"skip_zscaler_flagged": "maybe"}, "skip_zscaler_flagged", True, "ZSCALER")
 
 

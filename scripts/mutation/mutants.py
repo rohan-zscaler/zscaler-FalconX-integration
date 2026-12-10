@@ -551,7 +551,7 @@ MUTANTS = [('P01 ignore incomplete pull', 'intelbridge/zscaler/sync.py', '    if
   '    if raw is None:\n        return default\n    value = raw.strip().lower()'),
  ('V27 flag bad value accepted',
   'intelbridge/util/util.py',
-  '    raise ValueError(f"config.ini [{name}] {key} must be true or false; got {raw!r}")',
+  '    raise ConfigError(f"config.ini [{name}] {key} must be true or false")',
   '    return default'),
  ('V28 seed pushed but not evidence',
   'intelbridge/intelbridge.py',

@@ -19,7 +19,7 @@ import requests
 import time
 import json
 from urllib.parse import urlsplit
-from util.util import load_http_settings, log_http_error, masked, retry_after_seconds, wait_before_retry
+from util.util import ConfigError, load_http_settings, log_http_error, masked, retry_after_seconds, wait_before_retry
 from falconpy import APIHarness
 
 
@@ -64,7 +64,7 @@ def _auth_method(section):
         return "legacy"
     value = raw.strip().lower()
     if value not in AUTH_METHODS:
-        raise ValueError(f"config.ini [ZSCALER] auth_method must be legacy or zidentity; got {raw!r}")
+        raise ConfigError("config.ini [ZSCALER] auth_method must be legacy or zidentity")
     return value
 
 
@@ -72,7 +72,7 @@ def _required(section, name, keys, why):
     """The values of keys that must be set; a missing or blank one stops startup, naming it."""
     missing = [k for k in keys if not str(section.get(k) or '').strip()]
     if missing:
-        raise ValueError(f"config.ini [{name}] {', '.join(missing)} must be set {why}")
+        raise ConfigError(f"config.ini [{name}] {', '.join(missing)} must be set {why}")
     return [str(section[k]) for k in keys]
 
 
@@ -85,13 +85,18 @@ def _https_url(section, key, path_allowed):
     raw = str(section.get(key) or '').strip()
     if not raw:
         return None
-    parts = urlsplit(raw)
+    shape = "an https:// URL" if path_allowed else "an https:// address with nothing after the host"
+    error = ConfigError(f"config.ini [{ZIDENTITY_SECTION}] {key} must be {shape} (no query, fragment or "
+                        "credentials)")
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        # urlsplit's own message quotes the address, user name and password included.
+        raise error from None
     if (parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment
             or parts.username is not None or parts.password is not None
             or (not path_allowed and parts.path.strip('/'))):
-        shape = "an https:// URL" if path_allowed else "an https:// address with nothing after the host"
-        raise ValueError(f"config.ini [{ZIDENTITY_SECTION}] {key} must be {shape} (no query, fragment or "
-                         f"credentials); got {raw!r}")
+        raise error
     return raw.rstrip('/')
 
 
@@ -105,21 +110,20 @@ def _oneapi_settings(config):
     ZIdentity cloud, not the ZIA one (zscalertwo, for example).
     """
     if not config.has_section(ZIDENTITY_SECTION):
-        raise ValueError(f"config.ini needs a [{ZIDENTITY_SECTION}] section when [ZSCALER] auth_method = zidentity")
+        raise ConfigError(f"config.ini needs a [{ZIDENTITY_SECTION}] section when [ZSCALER] auth_method = zidentity")
     section = config[ZIDENTITY_SECTION]
     vanity, client_id, client_secret = _required(section, ZIDENTITY_SECTION,
                                                  ("vanity_domain", "client_id", "client_secret"),
                                                  "when [ZSCALER] auth_method = zidentity")
     vanity = vanity.strip()
     if not _LABEL.match(vanity):
-        raise ValueError(f"config.ini [{ZIDENTITY_SECTION}] vanity_domain must be the first part of your ZIdentity "
-                         f"sign-in address (for https://acme.zslogin.net, acme); got {vanity!r}")
+        raise ConfigError(f"config.ini [{ZIDENTITY_SECTION}] vanity_domain must be the first part of your "
+                          "ZIdentity sign-in address (for https://acme.zslogin.net, acme)")
     cloud = str(section.get('cloud') or '').strip().lower() or "production"
     token_url, api_base = _https_url(section, 'token_url', True), _https_url(section, 'api_base', False)
     if cloud not in ZIDENTITY_CLOUDS and not (token_url and api_base):
-        raise ValueError(f"config.ini [{ZIDENTITY_SECTION}] cloud must be production (the default) or beta: it is "
-                         f"the ZIdentity cloud, not your ZIA cloud. For another one, set token_url and api_base; "
-                         f"got {section.get('cloud')!r}")
+        raise ConfigError(f"config.ini [{ZIDENTITY_SECTION}] cloud must be production (the default) or beta: it "
+                          "is the ZIdentity cloud, not your ZIA cloud. For another one, set token_url and api_base")
     production = cloud == "production"
     token_url = token_url or f"https://{vanity}.zslogin{'' if production else cloud}.net/oauth2/v1/token"
     api_base = api_base or ("https://api.zsapi.net" if production else f"https://api.{cloud}.zsapi.net")
@@ -136,7 +140,7 @@ def configure(cfg):
     config.
 
     Raises:
-        ValueError: naming the setting, if one the chosen method needs is missing
+        ConfigError: naming the setting, if one the chosen method needs is missing
             or invalid.
     """
     global auth_method, HAS_SESSION, zs_hostname, zs_username, zs_password, zs_api_key

@@ -40,6 +40,20 @@ HTTP_SECTION = "HTTP"
 _T = TypeVar("_T")
 
 
+class ConfigError(ValueError):
+    """A config.ini setting the bridge can't use. Its message names the setting and
+    never quotes the value, which could be (or include) a secret: startup logs it."""
+
+
+def whole_number(section: Mapping[str, str], key: str, name: str) -> int:
+    """A required whole-number setting; a missing one raises KeyError, an unreadable one names the key."""
+    try:
+        return int(section[key])
+    except ValueError:
+        raise ConfigError(f"config.ini [{name}] {key} must be a whole number, digits only "
+                          "(10000, not 10,000), with no comment on the same line") from None
+
+
 @dataclass(frozen=True)
 class HttpSettings:
     """Timeout and retry settings from the optional [HTTP] config section.
@@ -78,7 +92,7 @@ def _setting(section: Mapping[str, str], key: str, default: _T,
         The parsed value, or ``default`` when the option is absent.
 
     Raises:
-        ValueError: If the option is present but invalid.
+        ConfigError: If the option is present but invalid.
     """
     raw = section.get(key)
     if raw is None:
@@ -88,7 +102,7 @@ def _setting(section: Mapping[str, str], key: str, default: _T,
     except ValueError:
         value = None
     if value is None or not valid(value):
-        raise ValueError(f"config.ini [{HTTP_SECTION}] {key} must be {requirement}; got {raw!r}")
+        raise ConfigError(f"config.ini [{HTTP_SECTION}] {key} must be {requirement}")
     return value
 
 
@@ -102,7 +116,7 @@ def config_flag(section: Mapping[str, str], key: str, default: bool, name: str) 
         return True
     if value in ("0", "no", "false", "off"):
         return False
-    raise ValueError(f"config.ini [{name}] {key} must be true or false; got {raw!r}")
+    raise ConfigError(f"config.ini [{name}] {key} must be true or false")
 
 
 def load_http_settings(config: configparser.ConfigParser) -> HttpSettings:
@@ -117,7 +131,7 @@ def load_http_settings(config: configparser.ConfigParser) -> HttpSettings:
         Validated timeout and retry settings.
 
     Raises:
-        ValueError: If any [HTTP] value is present but invalid.
+        ConfigError: If any [HTTP] value is present but invalid.
     """
     defaults = HttpSettings()
     if not config.has_section(HTTP_SECTION):

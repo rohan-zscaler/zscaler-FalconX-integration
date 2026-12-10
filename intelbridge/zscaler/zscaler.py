@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 import auth.auth as auth
 from auth.auth import auth_header, keep_headers, zs_auth, zs_logout
 from zscaler import lookup_cache, run_state
-from util.util import (config_flag, increment, load_http_settings, log_http_error,
-                       retry_after_seconds, wait_before_retry, write_data, write_rejected)
+from util.util import (ConfigError, config_flag, increment, load_http_settings, log_http_error,
+                       retry_after_seconds, wait_before_retry, whole_number, write_data, write_rejected)
 
 
 config = configparser.ConfigParser(interpolation=None)
@@ -37,7 +37,7 @@ zs_url_category = _category_name(zs_config)
 # part of the content that a run removes.
 SEED_URL = run_state.SEED_URL
 log_config = config['LOG']
-data_log = int(log_config['log_indicators'])
+data_log = whole_number(log_config, 'log_indicators', 'LOG')
 # Timeouts and retry limits from the optional [HTTP] section of config.ini.
 http_settings = load_http_settings(config)
 # Failures that are retried with backoff up to http_settings.max_retries. A
@@ -73,8 +73,7 @@ def _lookup_interval(section):
     except ValueError:
         value = -1.0
     if not math.isfinite(value) or value < 0:
-        raise ValueError(f"config.ini [ZSCALER] lookup_interval must be a number of seconds, "
-                         f"0 or more; got {raw!r}")
+        raise ConfigError("config.ini [ZSCALER] lookup_interval must be a number of seconds, 0 or more")
     return value
 
 
