@@ -895,7 +895,9 @@ class IntelBridge():
                 deleted, loop = self.etl_loop(None, None, deleted, loop)
             except Exception:
                 if(chron == 1):
-                    raise
+                    # Into the log file too: under cron, stderr is usually discarded.
+                    logging.exception(f"Loop {loop} failed.")
+                    sys.exit(1)
                 # Looping mode is meant to run unattended: one failed cycle (an outage
                 # that outlasts the retries) must not end it.
                 logging.exception(f"Loop {loop} failed; trying again in {PENDING_RETRY_SECONDS // 60} minutes.")

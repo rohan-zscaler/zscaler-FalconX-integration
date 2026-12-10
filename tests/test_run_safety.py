@@ -10,6 +10,7 @@ a full quota. Each asserts the safe outcome:
 """
 import json
 import logging
+import sys
 
 import pytest
 import requests
@@ -535,7 +536,7 @@ def test_looping_mode_survives_a_failed_cycle(monkeypatch, no_sleep):
     assert cycles == [1, 2] and no_sleep == [ib.PENDING_RETRY_SECONDS]
 
 
-def test_a_single_run_lets_an_error_end_it(monkeypatch):
+def test_a_single_run_lets_an_error_end_it(monkeypatch, caplog):
     monkeypatch.setattr(ib, "chron", 1)
     cycles = []
 
@@ -545,8 +546,23 @@ def test_a_single_run_lets_an_error_end_it(monkeypatch):
             raise EndLoop                  # a second cycle: ends the test's loop
         raise RuntimeError("Falcon outage")
     monkeypatch.setattr(ib.IntelBridge, "etl_loop", etl_loop)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SystemExit) as exit_info:
         ib.IntelBridge().start()
+    assert exit_info.value.code == 1 and cycles == [1]
+    # Logged with its traceback: under cron the log file may be all there is.
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.getMessage() == "Loop 1 failed." and "RuntimeError: Falcon outage" in caplog.text
+
+
+def test_a_single_run_lets_a_sys_exit_through_unlogged(monkeypatch, caplog):
+    monkeypatch.setattr(ib, "chron", 1)
+
+    def etl_loop(self, *a):
+        sys.exit(75)
+    monkeypatch.setattr(ib.IntelBridge, "etl_loop", etl_loop)
+    with pytest.raises(SystemExit) as exit_info:
+        ib.IntelBridge().start()
+    assert exit_info.value.code == 75 and "failed" not in caplog.text
 
 
 def test_waiting_times():
@@ -810,8 +826,9 @@ def test_falcon_is_pulled_before_zia_is_signed_in(monkeypatch):
         order.append("pull")
         raise RuntimeError("Falcon 403: missing scope")
     monkeypatch.setattr(ib.IntelBridge, "pull", pull)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SystemExit) as exit_info:
         ib.IntelBridge().start()
+    assert exit_info.value.code == 1
     assert order == ["falcon sign-in", "pull"], "ZIA must not be touched when Falcon fails"
 
 

@@ -170,6 +170,8 @@ With `disable_loop=1`, the process exits with status 0 after a clean run and wit
 - the run stopped because of pending changes it can't tell are its own, or couldn't activate at its start (logged as ERROR): nothing was synced, and if the changes stay pending, someone has to activate or discard them;
 - an error stopped the run (an outage that outlasted the retries, refused credentials, and so on).
 
+An error that stops a run (with its traceback), or a `config.ini` error that keeps it from starting (a missing section or setting, a bad value), is written to the run's log file in `logs/` as well as to stderr, so a cron job that discards stderr still has it.
+
 It exits with status 75 (`EX_TEMPFAIL`) without signing in anywhere when another run holds `state/lock`. That run is doing the work, so a scheduler that starts runs more often than one takes (hourly cron while a long first run is still going) should treat 75 as success.
 
 Stale entries that ZIA refuses to remove, and that a full replace of the category's list couldn't take out either (see step 8 below), stay in the category; they're logged as a warning and don't make the run degraded. In looping mode, a run that stops (pending changes, the lock, an error) tries again in an hour; a degraded run waits the usual 12 hours. Changing `config.ini` needs a restart of a looping bridge.
