@@ -5,7 +5,7 @@ This tool seamlessly integrates CrowdStrike's Falcon's Threat Intelligence with 
 During runtime, the integration maintains a custom URL category in zscaler ZIA. Left to run indefinitely and unsupervised, it will automatically populate its URL Category with the newest Falcon Intel Indicators. This occurs in a 12 hour loop, and can be left running on a server for eternity or scheduled as a chron job.
 
 # Getting Started
-First, remove any CrowdStrike related URL Categories from your ZIA tenant from previous iterations of the integration. You only need to do this once, the script handles its creation and maintenence.
+The bridge creates its custom URL category on its first run and maintains it from then on. If an older version of the bridge already keeps a `CrowdStrike` category, leave it in place: the first run migrates its entries to the canonical form without dropping coverage (see the Patch Notes). Otherwise, check that no category made for something else is named `CrowdStrike`, or set `category_name` (see `category_name` below).
 ## Requirements
 - zscaler ZIA
 - CrowdStrike Falcon Intel
@@ -22,13 +22,16 @@ git clone https://github.com/CrowdStrike/zscaler-FalconX-integration.git
 cd zscaler-FalconX-integration
 ```
 
-## Install Dependencies with pip3
+## Install Dependencies
+Install them in a virtual environment: newer Linux distributions refuse a plain `pip install` into the system Python. On Debian or Ubuntu, first install `python3-venv` and `python3-pip`; on RHEL 8 or 9, whose `python3` is older than 3.10, install `python3.11` and `python3.11-pip` and use `python3.11` below.
 ```bash
-pip3 install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
+Then run the bridge with `.venv/bin/python intelbridge` wherever this README says `python3 intelbridge`.
 
 ## Configure
-Input your configurations in config.ini. Do not use quotes or ticks for any of these values. Values are read literally: a `%` in a password or secret is written as a single `%`. Put comments on their own line, starting with `#`: text after a value on the same line becomes part of the value.
+Input your configurations in config.ini. Do not use quotes or ticks for any of these values. Values are read literally: a `%` in a password or secret is written as a single `%`. Put comments on their own line, starting with `#`: text after a value on the same line becomes part of the value. Edit the template's lines in place: a section or setting that appears twice stops the bridge at startup, and so does a missing `[CROWDSTRIKE]`, `[ZSCALER]`, `[CHRON]` or `[LOG]` section (`[HTTP]` is optional).
 
 Most of the fields are self-explanatory, but be sure to put some thought into the LIMIT field. This field determines how many malicious URLs the Intel Bridge will maintain in your ZIA tenant. Zscaler offers different subscription tiers with varying maximum custom URLs (from 25K to 275K). Consider this, as well as your existing custom URL categories when you choose a value: when the quota is full, the category holds the newest indicators that fit, and every run reports the rest and exits with status 1 until `limit` or the quota changes. So for example, if you have a limit of 25K, and are already using 10K in another URL category, consider a value like 14000. That way, you won't go over the limit, and you leave yourself some wiggle room.
 
@@ -55,7 +58,7 @@ Most of the fields are self-explanatory, but be sure to put some thought into th
 | `lookup_interval` | Optional. Seconds between URL lookup calls (Default 10, about 360 calls per hour, under ZIA's documented 400 per hour) |
 | `lookup_cache_days` | Optional. Days to remember each URL lookup result (Default 7). 0 turns the cache off |
 | `skip_zscaler_flagged` | Optional. true (Default) skips URLs that Zscaler already flags as malicious. false pushes every indicator and makes no lookups |
-| `activate_pending_changes` | Optional. Default false: if ZIA has pending changes that the bridge didn't make (when a run starts, or just before its first write), the run stops without changing or activating anything. Set true only if this ZIA admin is used by the bridge alone |
+| `activate_pending_changes` | Optional. Default false: if ZIA has pending changes that the bridge didn't make (when a run starts, or just before its first write), the run stops without changing or activating anything. With true, the bridge tries to activate them, but ZIA queues that activation behind other admins' unfinished edits and the run stops anyway, so it only helps clear the bridge's own leftovers; leave it false unless the admin or API client is used by the bridge alone |
 
 **`[ZIDENTITY]`**
 
@@ -89,7 +92,9 @@ Most of the fields are self-explanatory, but be sure to put some thought into th
 | `max_retries` | Retries after a connection error, a timeout or a 5xx from ZIA, or a 429 or 5xx from Falcon. 0 disables retrying (Default 5) |
 | `retry_backoff` | Seconds before the first retry. The wait doubles on each retry (Default 30) |
 
-**`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, a `CrowdStrike` category left by an older version of the bridge is used as before.
+**`category_name`.** Changing it makes the bridge create and fill a new category with the new name. It leaves the old category as it is: the old one keeps its entries, which still count against the custom URL quota, and stays in any policy rule that uses it. The new category is in no rule until you add it. Once the new category is in your URL filtering rules, delete the old one in the ZIA Admin Portal. The bridge replaces a category's URLs with the Falcon feed, so the name must not be one that a category made for anything else already has: if a category with that name exists and doesn't hold the bridge's seed URL (`mine.ppxxmr.com`, which every category the bridge creates holds), the run stops with an error rather than use it, even if the category is empty: its policy rules would then apply to the feed. To have the bridge fill a category you made for it, add `mine.ppxxmr.com` to the category first. Under the default name, the bridge uses any existing `CrowdStrike` category, whoever made it (as older versions did), and replaces its URLs with the Falcon feed: if one exists for another purpose, set `category_name`.
+
+**False positives.** The bridge has no allowlist, and an entry deleted from its category by hand comes back on the next run while Falcon still lists it. To unblock a legitimate site, put it in a custom category of its own with an Allow rule placed above the rule that blocks the bridge's category, and activate; the bridge never changes other categories or rules.
 
 ### Signing in with ZIdentity (OneAPI)
 
@@ -184,8 +189,9 @@ Stale entries that ZIA refuses to remove, and that a full replace of the categor
 #!/bin/sh
 # /opt/intel-bridge/run.sh
 cd /opt/intel-bridge || exit 1
-/usr/bin/python3 intelbridge >/dev/null 2>&1
+.venv/bin/python intelbridge >/dev/null 2>&1
 s=$?
+echo "$(date '+%Y-%m-%d %H:%M') exit $s" >> logs/runs.txt
 case $s in
   0|75) ;;
   *) echo "Intel Bridge exited with status $s; see /opt/intel-bridge/logs/" ;;
@@ -195,7 +201,7 @@ and a crontab line that runs it every hour:
 ```
 0 * * * * /bin/sh /opt/intel-bridge/run.sh
 ```
-cron mails what a job prints, so this mails only when a run fails, stops or is degraded. The run's own log is in `logs/`, so its console output is discarded.
+cron mails what a job prints, so this mails only when a run fails, stops or is degraded, if the host can send mail; many servers can't, so `logs/runs.txt` keeps each run's time and exit status as well. The run's own log is in `logs/`, so its console output is discarded.
 
 **systemd.** Use a timer that starts a one-shot service, again with `disable_loop=1`:
 ```ini
@@ -209,7 +215,7 @@ After=network-online.target
 Type=oneshot
 User=intelbridge
 WorkingDirectory=/opt/intel-bridge
-ExecStart=/usr/bin/python3 intelbridge
+ExecStart=/opt/intel-bridge/.venv/bin/python intelbridge
 # 75: another run in this directory (a manual run, a dry run, a preflight)
 # holds the lock. That's not a failure.
 SuccessExitStatus=75
@@ -227,7 +233,7 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ```
-Enable it with `systemctl enable --now intel-bridge.timer`. systemd never runs a second instance of the service: if the timer fires while a run is still going, nothing new starts. A `Type=oneshot` service has no start timeout by default, which a long first run needs. If you run looping mode as a long-running service instead, set `Restart=on-failure` only together with a `RestartSec=` well above the API session timeout (for example `RestartSec=15min`).
+Enable it with `systemctl enable --now intel-bridge.timer`. With `Persistent=true`, a run missed while the host was down starts as soon as it boots; drop it if runs must stay in a change window. systemd never runs a second instance of the service: if the timer fires while a run is still going, nothing new starts. A `Type=oneshot` service has no start timeout by default, which a long first run needs. If you run looping mode as a long-running service instead, set `Restart=on-failure` only together with a `RestartSec=` well above the API session timeout (for example `RestartSec=15min`).
 
 **Docker.** The bridge finds `config.ini`, `logs/` and `state/` in its working directory, so set the image's `WORKDIR` to the directory that holds `intelbridge/`, and mount into it:
 - `config.ini`, read-only;
