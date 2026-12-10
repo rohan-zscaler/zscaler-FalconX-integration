@@ -22,6 +22,8 @@ import pathlib
 import tempfile
 import time
 
+from util.util import ConfigError
+
 STATE_DIR = pathlib.Path("state")
 CACHE_FILE = STATE_DIR / "lookup_cache.json"
 DEFAULT_TTL_DAYS = 7
@@ -78,8 +80,7 @@ def ttl_days(section):
     except ValueError:
         value = -1
     if value < 0:
-        raise ValueError(f"config.ini [ZSCALER] lookup_cache_days must be a whole number of days, "
-                         f"0 or more; got {raw!r}")
+        raise ConfigError("config.ini [ZSCALER] lookup_cache_days must be a whole number of days, 0 or more")
     return value
 
 

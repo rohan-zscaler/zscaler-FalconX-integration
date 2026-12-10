@@ -37,12 +37,12 @@ import util.util as utils
 import auth.auth as auth
 from auth.auth import cs_auth, zs_logout
 from auth.auth import zs_auth
-from util.util import config_flag, convert, next_hour, write_rejected
+from util.util import config_flag, convert, next_hour, whole_number, write_rejected
 
 config = configparser.ConfigParser(interpolation=None)
 config.read('config.ini')
 chron_config = config['CHRON']
-chron = int(chron_config['disable_loop'])
+chron = whole_number(chron_config, 'disable_loop', 'CHRON')
 # [ZSCALER] activate_pending_changes (default false). If ZIA already has pending
 # changes when a run starts (or before its first write) and they are not left over
 # from this bridge's own unfinished run, the run stops without changing or

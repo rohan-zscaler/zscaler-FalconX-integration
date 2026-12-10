@@ -59,7 +59,11 @@ def main(argv=None):
     import configparser
     import logging
     import os
-    from util.util import start_log
+    try:
+        from util.util import ConfigError, start_log
+    except ImportError as error:
+        # Before the log exists: stderr only (run.sh copies it to logs/cron-output.txt).
+        sys.exit(f"Can't start: {error}. Install the packages in requirements.txt (see README.md).")
     # Before the imports below: they read config.ini, and under cron only the log
     # file shows why a run couldn't start.
     try:
@@ -81,14 +85,33 @@ def main(argv=None):
     except configparser.Error as error:
         logging.error(f"Can't start: config.ini: {_parse_error(error)}")
         sys.exit(1)
+    except ConfigError as error:
+        logging.error(f"Can't start: {error}")
+        sys.exit(1)
+    except UnicodeDecodeError as error:
+        logging.error(f"Can't start: config.ini isn't {error.encoding} text (byte {error.start}): "
+                      "save it as UTF-8")
+        sys.exit(1)
     except ValueError as error:
-        logging.error(f"Can't start: config.ini: {error}")
+        # Not the bridge's own check: its message may quote a setting's value.
+        logging.error(f"Can't start: a setting in config.ini can't be read ({type(error).__name__}). "
+                      "Check the values in config.ini")
+        sys.exit(1)
+    except Exception:
+        # A missing package, for example: the log file must say why a cron run stopped.
+        logging.exception("Can't start.")
         sys.exit(1)
     logging.info("Intel Bridge main routine starting...")
-    intelbridge = IntelBridge(dry_run=args.dry_run)
-    if args.preflight:
-        sys.exit(intelbridge.preflight())
-    intelbridge.start()
+    try:
+        intelbridge = IntelBridge(dry_run=args.dry_run)
+        if args.preflight:
+            sys.exit(intelbridge.preflight())
+        intelbridge.start()
+    except Exception:
+        # A looping or single run logs its own failures; this catches the rest
+        # (a dry run, the preflight). sys.exit() is not an Exception and passes.
+        logging.exception("The run failed.")
+        sys.exit(1)
     return
 
 

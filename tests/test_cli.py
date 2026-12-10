@@ -79,7 +79,7 @@ def run_log(directory):
     (lambda c: None, "config.ini has no 'CROWDSTRIKE' section or setting"),
     (lambda c: c.replace("[CHRON]\ndisable_loop=1\n", ""), "config.ini has no 'CHRON' section or setting"),
     (lambda c: c.replace("[ZSCALER]\n", "[ZSCALER]\nactivate_pending_changes=maybe\n"),
-     "config.ini [ZSCALER] activate_pending_changes must be true or false; got 'maybe'"),
+     "config.ini [ZSCALER] activate_pending_changes must be true or false"),
     (lambda c: c.replace("[HTTP]\n", "[HTTP]\nmax_retries=-1\n"), "max_retries"),
 ], ids=["no config.ini", "missing section", "bad flag", "bad HTTP setting"])
 def test_a_config_error_at_startup_is_in_the_log_file(tmp_path, workdir, change, expect):
@@ -146,3 +146,111 @@ def test_an_unwritable_logs_folder_is_named_as_such(tmp_path, workdir):
     assert result.returncode == 1
     assert "Can't start: can't write the log in" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+# A setting's value can be, or include, a secret: a bad one is named, never quoted.
+def zidentity(extra):
+    return lambda c: (c.replace("[ZSCALER]\n", "[ZSCALER]\nauth_method=zidentity\n")
+                      + f"\n[ZIDENTITY]\nvanity_domain=acme\nclient_id=x\nclient_secret=s\n{extra}\n")
+
+
+WHOLE_NUMBER = "must be a whole number, digits only (10000, not 10,000)"
+
+
+@pytest.mark.parametrize("change, expect", [
+    (zidentity(f"token_url=https://svc:{SECRET}@acme.zslogin.net/oauth2/v1/token"),
+     "config.ini [ZIDENTITY] token_url must be an https:// URL (no query, fragment or credentials)"),
+    (zidentity(f"token_url=https://acme.zslogin.net/oauth2/v1/token?client_secret={SECRET}"),
+     "config.ini [ZIDENTITY] token_url must be an https:// URL"),
+    # urlsplit refuses a host that NFKC turns into a / (U+2100 is a/c), quoting it.
+    (zidentity(f"api_base=https://{SECRET}℀.zsapi.net"),
+     "config.ini [ZIDENTITY] api_base must be an https:// address with nothing after the host"),
+    (lambda c: c.replace("limit=2500\n", f"limit=2500 # {SECRET}\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
+    (lambda c: c.replace("limit=2500\n", "limit=10,000\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
+    (lambda c: c.replace("limit=2500\n", "limit=\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
+    (lambda c: c.replace("disable_loop=1\n", f"disable_loop={SECRET}\n"), f"config.ini [CHRON] disable_loop {WHOLE_NUMBER}"),
+    (lambda c: c.replace("log_indicators=0\n", f"log_indicators={SECRET}\n"),
+     f"config.ini [LOG] log_indicators {WHOLE_NUMBER}"),
+    (lambda c: c.replace("type=url\n", f"type={SECRET}\n"), "config.ini [CROWDSTRIKE] type must be url, domain or url,domain"),
+    (lambda c: c.replace("[ZSCALER]\n", f"[ZSCALER]\nauth_method={SECRET}\n"),
+     "config.ini [ZSCALER] auth_method must be legacy or zidentity"),
+    (lambda c: c.replace("max_retries=2\n", f"max_retries={SECRET}\n"), "config.ini [HTTP] max_retries must be"),
+    (lambda c: c.replace("secret=test-secret\n", f"secret=test-\xff{SECRET}\n"),
+     "Can't start: config.ini isn't utf-8 text (byte 46): save it as UTF-8"),
+], ids=["token_url credentials", "token_url query", "NFKC host", "limit with a comment", "limit with a comma",
+        "blank limit", "disable_loop", "log_indicators", "type", "auth_method", "HTTP setting", "not UTF-8"])
+def test_a_bad_setting_is_named_and_its_value_never_logged(tmp_path, workdir, change, expect):
+    config = change((workdir / "config.ini").read_text())
+    if "\xff" in config:
+        (tmp_path / "config.ini").write_bytes(config.encode("latin-1"))
+        config = None
+    result = run_bridge(tmp_path, config)
+    assert result.returncode == 1, result.stderr
+    log = run_log(tmp_path)
+    assert expect in log and expect in result.stderr
+    assert SECRET not in log and SECRET not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def failing_import(monkeypatch, error):
+    """`from intelbridge import IntelBridge` raises error."""
+    class Module:
+        def __getattr__(self, name):
+            raise error
+    monkeypatch.setitem(sys.modules, "intelbridge", Module())
+    monkeypatch.setattr(util, "start_log", lambda: None)
+
+
+def test_another_value_error_at_startup_is_named_by_type_only(monkeypatch, caplog):
+    failing_import(monkeypatch, ValueError(f"invalid literal: {SECRET!r}"))
+    with pytest.raises(SystemExit) as exit_info:
+        bridge_main().main([])
+    assert exit_info.value.code == 1
+    assert "Can't start: a setting in config.ini can't be read (ValueError)" in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_any_other_startup_failure_is_logged_with_its_traceback(monkeypatch, caplog):
+    failing_import(monkeypatch, ModuleNotFoundError("No module named 'falconpy'"))
+    with pytest.raises(SystemExit) as exit_info:
+        bridge_main().main([])
+    assert exit_info.value.code == 1
+    assert "Can't start." in caplog.text and "No module named 'falconpy'" in caplog.text
+    assert "Traceback" in caplog.text
+
+
+def test_a_missing_package_before_the_log_starts_is_named(monkeypatch):
+    monkeypatch.setitem(sys.modules, "util.util", None)
+    with pytest.raises(SystemExit) as exit_info:
+        bridge_main().main([])
+    assert "Can't start:" in str(exit_info.value.code) and "requirements.txt" in str(exit_info.value.code)
+
+
+@pytest.mark.parametrize("argv", [["--dry-run"], ["--preflight"], []])
+def test_a_run_that_fails_outside_its_own_handling_is_logged(monkeypatch, caplog, argv):
+    class Bridge:
+        def __init__(self, dry_run=False):
+            pass
+
+        def start(self):
+            raise RuntimeError("boom")
+
+        def preflight(self):
+            raise RuntimeError("boom")
+    monkeypatch.setattr(ib, "IntelBridge", Bridge)
+    monkeypatch.setattr(util, "start_log", lambda: None)
+    with pytest.raises(SystemExit) as exit_info:
+        bridge_main().main(argv)
+    assert exit_info.value.code == 1
+    assert "The run failed." in caplog.text and "RuntimeError: boom" in caplog.text
+
+
+def test_a_dry_run_that_fails_is_in_the_log_file(tmp_path, workdir, monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(ib.IntelBridge, "etl_loop", fail)
+    monkeypatch.setattr(util, "start_log", lambda: None)
+    with pytest.raises(SystemExit) as exit_info:
+        bridge_main().main(["--dry-run"])
+    assert exit_info.value.code == 1
+    assert "The run failed." in caplog.text and "RuntimeError: boom" in caplog.text

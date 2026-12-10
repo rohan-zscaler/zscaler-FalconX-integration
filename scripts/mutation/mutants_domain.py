@@ -19,7 +19,7 @@ MUTANTS = [
  ('D08 both types joined without the list brackets', IN, 'return "type:[" + ",".join(f"\'{t}\'" for t in types) + "]"',
   'return "type:" + ",".join(f"\'{t}\'" for t in types)'),
  ('D09 one type uses the list form too', IN, "    if len(types) == 1:\n        return f\"type:'{types[0]}'\"\n", ""),
- ('D10 an unknown type accepted', IN, "    if unknown:\n        raise ValueError", "    if False:\n        raise ValueError"),
+ ('D10 an unknown type accepted', IN, "    if unknown:\n        raise ConfigError", "    if False:\n        raise ConfigError"),
  ('D11 case not ignored', IN, 't.strip().lower() for t in str(raw or "")', 't.strip() for t in str(raw or "")'),
  ('D12 blank type pulls nothing', IN, 'if t.strip()} or {"url"}', 'if t.strip()}'),
  ('D13 types in config order', IN, 'return tuple(t for t in INDICATOR_TYPES if t in names)', 'return tuple(sorted(names))'),

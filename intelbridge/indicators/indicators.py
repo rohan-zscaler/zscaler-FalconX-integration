@@ -14,6 +14,7 @@ import os
 from auth.auth import cs_auth, http_settings
 from util.util import log_http_error, wait_before_retry
 from util.util import write_rejected
+from util.util import ConfigError, whole_number
 
 import datetime
 import urllib.parse
@@ -30,12 +31,12 @@ def indicator_types(raw):
 
     raw - the setting's value: one type, or several separated by commas (url,domain);
           missing or blank means url
-    raises: ValueError naming the setting, for a type the bridge can't push
+    raises: ConfigError naming the setting, for a type the bridge can't push
     """
     names = {t.strip().lower() for t in str(raw or "").split(",") if t.strip()} or {"url"}
     unknown = sorted(names - set(INDICATOR_TYPES))
     if unknown:
-        raise ValueError(f"config.ini [CROWDSTRIKE] type must be url, domain or url,domain; got {raw!r}")
+        raise ConfigError("config.ini [CROWDSTRIKE] type must be url, domain or url,domain")
     return tuple(t for t in INDICATOR_TYPES if t in names)
 
 
@@ -50,7 +51,7 @@ def type_filter(types):
 
 
 cs_indicator_types = indicator_types(cs_config.get('type'))
-limit = int(cs_config['limit']) if int(cs_config['limit']) <= 275000 else 275000
+limit = min(whole_number(cs_config, 'limit', 'CROWDSTRIKE'), 275000)
 dir = os.path.dirname(os.path.realpath(__file__))
 
 # Indicators are pushed in one canonical form, so that the same threat is never

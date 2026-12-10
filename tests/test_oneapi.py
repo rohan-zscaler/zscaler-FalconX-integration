@@ -77,7 +77,7 @@ def test_auth_method_is_read_case_insensitively():
 
 
 def test_an_unknown_auth_method_stops_startup_naming_the_setting():
-    with pytest.raises(ValueError, match=r"\[ZSCALER\] auth_method must be legacy or zidentity; got 'oauth'"):
+    with pytest.raises(ValueError, match=r"\[ZSCALER\] auth_method must be legacy or zidentity$"):
         auth._auth_method({"auth_method": "oauth"})
 
 
