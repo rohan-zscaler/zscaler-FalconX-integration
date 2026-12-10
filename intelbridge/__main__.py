@@ -34,6 +34,23 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _parse_error(error):
+    """Where config.ini can't be parsed, without the text of the line: configparser
+    quotes the offending line, which can be part of a secret."""
+    lines = [str(n) for n, _ in getattr(error, "errors", None) or []]
+    if not lines and getattr(error, "lineno", None):
+        lines = [str(error.lineno)]
+    where = f" (line {', '.join(lines)})" if lines else ""
+    hint = {"MissingSectionHeaderError": ": the file must start with a [section] line, with nothing "
+                                         "(not even an invisible byte-order mark) before it",
+            "ParsingError": ": each setting must be name=value on one line, and a comment its own line "
+                            "starting with #",
+            "DuplicateSectionError": f": section [{getattr(error, 'section', '')}] appears twice",
+            "DuplicateOptionError": f": {getattr(error, 'option', '')} appears twice in "
+                                    f"[{getattr(error, 'section', '')}]"}.get(type(error).__name__, "")
+    return f"can't be parsed{where}{hint}"
+
+
 def main(argv=None):
     """Initializes and starts intel bridge object
     returns: N/A
@@ -41,17 +58,30 @@ def main(argv=None):
     args = parse_args(argv)
     import configparser
     import logging
+    import os
     from util.util import start_log
     # Before the imports below: they read config.ini, and under cron only the log
     # file shows why a run couldn't start.
-    start_log()
+    try:
+        start_log()
+    except OSError as error:
+        sys.exit(f"Can't start: can't write the log in {os.getcwd()}/logs: {error}. "
+                 "If a run as another user (root) created logs/ or state/, give them back to this user.")
+    # configparser skips a file it can't read, which would look like a missing section.
+    if os.path.exists("config.ini") and not os.access("config.ini", os.R_OK):
+        logging.error("Can't start: config.ini exists but this user can't read it. "
+                      "If it was edited as another user (root), give it back to this user.")
+        sys.exit(1)
     try:
         from intelbridge import IntelBridge
     except KeyError as missing:
         logging.error(f"Can't start: config.ini has no {missing} section or setting. "
                       "Run the bridge from the directory that holds config.ini.")
         sys.exit(1)
-    except (ValueError, configparser.Error) as error:
+    except configparser.Error as error:
+        logging.error(f"Can't start: config.ini: {_parse_error(error)}")
+        sys.exit(1)
+    except ValueError as error:
         logging.error(f"Can't start: config.ini: {error}")
         sys.exit(1)
     logging.info("Intel Bridge main routine starting...")

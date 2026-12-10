@@ -1,5 +1,6 @@
 """The command line: `python3 intelbridge [--dry-run | --preflight]`."""
 import importlib.util
+import os
 import subprocess
 import sys
 
@@ -96,3 +97,52 @@ def test_a_single_run_failure_is_in_the_log_file(tmp_path, workdir):
     log = run_log(tmp_path)
     assert "Loop 1 failed." in log and "Traceback" in log
     assert "Loop 1 failed." in result.stderr
+
+
+# configparser quotes the line it can't parse, and a secret wrapped onto a second line
+# would be that line: the log names only where the problem is.
+SECRET = "FAKE-SECRET-part2-do-not-log"
+
+
+@pytest.mark.parametrize("change, expect", [
+    (lambda c: c.replace("secret=test-secret\n", f"secret=test-secret\n{SECRET}\n"),
+     "config.ini: can't be parsed (line 5): each setting must be name=value on one line"),
+    (lambda c: f"client={SECRET}\n" + c,
+     "config.ini: can't be parsed (line 1): the file must start with a [section] line"),
+    (lambda c: "﻿" + c.lstrip("\n").replace("client=test-client", f"client={SECRET}"),
+     "config.ini: can't be parsed (line 1): the file must start with a [section] line"),
+    (lambda c: c.replace("[CHRON]\n", f"[CHRON]\ndisable_loop={SECRET}\n"),
+     "config.ini: can't be parsed (line 17): disable_loop appears twice in [CHRON]"),
+    (lambda c: c + f"\n[LOG]\nlog_indicators={SECRET}\n", "section [LOG] appears twice"),
+], ids=["wrapped secret", "no section header", "byte-order mark", "duplicate setting", "duplicate section"])
+def test_a_config_parse_error_names_the_line_not_its_text(tmp_path, workdir, change, expect):
+    result = run_bridge(tmp_path, change((workdir / "config.ini").read_text()))
+    assert result.returncode == 1, result.stderr
+    log = run_log(tmp_path)
+    assert expect in log and expect in result.stderr
+    assert SECRET not in log and SECRET not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_an_unreadable_config_is_named_as_such(tmp_path, workdir):
+    (tmp_path / "config.ini").write_text((workdir / "config.ini").read_text())
+    (tmp_path / "config.ini").chmod(0)
+    if os.access(tmp_path / "config.ini", os.R_OK):
+        pytest.skip("running as root: every file is readable")
+    result = run_bridge(tmp_path, None)
+    assert result.returncode == 1, result.stderr
+    assert "config.ini exists but this user can't read it" in run_log(tmp_path)
+
+
+def test_an_unwritable_logs_folder_is_named_as_such(tmp_path, workdir):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs").chmod(0o500)
+    if os.access(tmp_path / "logs", os.W_OK):
+        pytest.skip("running as root: every folder is writable")
+    try:
+        result = run_bridge(tmp_path, (workdir / "config.ini").read_text())
+    finally:
+        (tmp_path / "logs").chmod(0o700)
+    assert result.returncode == 1
+    assert "Can't start: can't write the log in" in result.stderr
+    assert "Traceback" not in result.stderr
