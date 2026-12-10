@@ -39,10 +39,21 @@ def main(argv=None):
     returns: N/A
     """
     args = parse_args(argv)
+    import configparser
     import logging
-    from intelbridge import IntelBridge
     from util.util import start_log
+    # Before the imports below: they read config.ini, and under cron only the log
+    # file shows why a run couldn't start.
     start_log()
+    try:
+        from intelbridge import IntelBridge
+    except KeyError as missing:
+        logging.error(f"Can't start: config.ini has no {missing} section or setting. "
+                      "Run the bridge from the directory that holds config.ini.")
+        sys.exit(1)
+    except (ValueError, configparser.Error) as error:
+        logging.error(f"Can't start: config.ini: {error}")
+        sys.exit(1)
     logging.info("Intel Bridge main routine starting...")
     intelbridge = IntelBridge(dry_run=args.dry_run)
     if args.preflight:
