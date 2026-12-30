@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -47,13 +48,21 @@ class ConfigError(ValueError):
     never quotes the value, which could be (or include) a secret: startup logs it."""
 
 
+_WHOLE_NUMBER_RE = re.compile(r"[0-9]+")
+
+
 def whole_number(section: Mapping[str, str], key: str, name: str) -> int:
-    """A required whole-number setting; a missing one raises KeyError, an unreadable one names the key."""
-    try:
-        return int(section[key])
-    except ValueError:
+    """A required whole-number setting; a missing one raises KeyError, an unreadable one names the key.
+
+    Digits only: int() itself accepts a leading sign and underscore digit
+    grouping (-5, 1_000), which would silently pass a typo through as a
+    different, valid-looking number.
+    """
+    value = section[key]
+    if not _WHOLE_NUMBER_RE.fullmatch(value):
         raise ConfigError(f"config.ini [{name}] {key} must be a whole number, digits only "
-                          "(10000, not 10,000), with no comment on the same line") from None
+                          "(10000, not 10,000), with no comment on the same line")
+    return int(value)
 
 
 @dataclass(frozen=True)
