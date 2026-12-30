@@ -1,0 +1,42 @@
+name: Release version
+
+# A release is a tag like v3.0.1, cut and pushed by hand (see the project's
+# notes on tagging; it's not automated). Nothing stops that tag from
+# disagreeing with the version intelbridge/util/version.py reports at
+# runtime (what `--version` prints, and what SECURITY.md asks a reporter to
+# quote) unless something checks. This does: it fails loudly, on the tag
+# itself, if they don't match. It can't block the tag from being created —
+# a tag push isn't gated the way a branch merge is — but a red check on a
+# just-pushed tag is the signal to fix it (delete and re-push the tag, or
+# bump the version and tag again) before anyone treats the release as real.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: tag matches util/version.py
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag to util/version.py
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' intelbridge/util/version.py)"
+          if [ -z "$code" ]; then
+            echo "::error file=intelbridge/util/version.py::couldn't find __version__ in the expected format"
+            exit 1
+          fi
+          if [ "$tag" != "$code" ]; then
+            echo "::error::tag v$tag doesn't match intelbridge/util/version.py (__version__ = \"$code\")"
+            exit 1
+          fi
+          echo "Tag v$tag matches util/version.py (__version__ = \"$code\")."
