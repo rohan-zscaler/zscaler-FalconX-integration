@@ -103,7 +103,7 @@ def single_attempts():
         zia.http_settings, auth.http_settings, zia.MAX_AUTH_RETRIES = saved
 
 
-class IntelBridge():
+class IntelBridge:
     def __init__(self, dry_run=False):
         """Initializes the class and saves start time
         dry_run - True to plan one run and report it, changing nothing (--dry-run)

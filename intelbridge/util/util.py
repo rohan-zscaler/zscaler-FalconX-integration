@@ -11,7 +11,8 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, TypeVar
+from typing import Any, TypeVar
+from collections.abc import Callable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
@@ -230,7 +231,7 @@ def convert(seconds):
     seconds %= 3600
     minutes = seconds // 60
     seconds %= 60
-    return "%d:%02d:%02d" % (hour, minutes, seconds)
+    return f"{int(hour)}:{int(minutes):02d}:{int(seconds):02d}"
 
 def listSplit(srcList, subLists=1):
     length = len(srcList)
@@ -328,7 +329,7 @@ def _redact_url(url: str) -> str:
     return urlunsplit(parts)
 
 
-def _describe_body(body: Any, content_type: str, opaque: Optional[str]) -> str:
+def _describe_body(body: Any, content_type: str, opaque: str | None) -> str:
     """Render an HTTP body for logging with sensitive fields redacted.
 
     JSON and form-encoded bodies are parsed and redacted. Any other body is

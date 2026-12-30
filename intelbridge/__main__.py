@@ -10,8 +10,8 @@ import sys
 # require Python 3.10+ (see requirements.txt and README.md).
 MINIMUM_PYTHON = (3, 10)
 if sys.version_info < MINIMUM_PYTHON:
-    sys.exit("Intel Bridge requires Python %d.%d or newer; found %s."
-             % (MINIMUM_PYTHON + (sys.version.split()[0],)))
+    sys.exit(f"Intel Bridge requires Python {MINIMUM_PYTHON[0]}.{MINIMUM_PYTHON[1]} or newer; "
+             f"found {sys.version.split()[0]}.")
 
 import argparse  # noqa: E402  (imports intentionally follow the version check)
 
