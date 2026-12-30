@@ -15,6 +15,8 @@ if sys.version_info < MINIMUM_PYTHON:
 
 import argparse  # noqa: E402  (imports intentionally follow the version check)
 
+from util.version import __version__  # noqa: E402  (no side effects: reads nothing)
+
 
 def parse_args(argv=None):
     """The command line. Parsed before the bridge's modules are imported, since
@@ -23,6 +25,7 @@ def parse_args(argv=None):
         prog="intelbridge",
         description="Sync CrowdStrike Falcon URL indicators into a ZIA custom URL category. Run it from the "
                     "directory that holds config.ini.")
+    parser.add_argument("--version", action="version", version=f"Intel Bridge {__version__}")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true",
                       help="pull, plan, look up and budget one run as a real run would, report the plan and "

@@ -27,6 +27,15 @@ def test_help_works_without_a_config(tmp_path):
     assert not (tmp_path / "logs").exists(), "--help starts nothing"
 
 
+def test_version_is_the_release_and_starts_nothing(tmp_path):
+    from util.version import __version__
+    result = subprocess.run([sys.executable, str(REPO / "intelbridge"), "--version"], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"Intel Bridge {__version__}\n"
+    assert not (tmp_path / "logs").exists(), "--version starts nothing"
+
+
 def test_dry_run_and_preflight_cannot_be_combined(capsys):
     with pytest.raises(SystemExit) as exit_info:
         bridge_main().parse_args(["--dry-run", "--preflight"])
