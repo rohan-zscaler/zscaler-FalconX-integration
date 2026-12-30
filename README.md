@@ -292,7 +292,7 @@ python -m pytest -q
 ruff check
 ```
 
-The tests make no network calls: HTTP is mocked, and sockets and DNS are blocked. `ruff check` looks for errors only (`ruff.toml`): undefined names, unused imports and variables, and syntax errors.
+The tests make no network calls: HTTP is mocked, and sockets and DNS are blocked. `ruff check` looks for errors, not style (`ruff.toml`): syntax errors, undefined names, unused imports and variables (pyflakes), likely bugs (bugbear), insecure calls and hard-coded secrets (bandit), and syntax the supported Pythons have better forms for (pyupgrade).
 
 **Mutation check.** `scripts/mutation/` holds hand-written mutants, each of which breaks the bridge in one small way. The check passes only if the tests catch every one:
 

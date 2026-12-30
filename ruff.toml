@@ -1,6 +1,17 @@
-# Lint for errors only, not style: syntax errors (E9) and pyflakes (F), such as
-# undefined names, unused imports and unused variables. CI runs `ruff check`.
+# Lint for errors, not style. CI runs `ruff check`.
+#   E9  syntax errors
+#   F   pyflakes: undefined names, unused imports and variables
+#   B   bugbear: mutable defaults, late-bound loop variables, bare except and the like
+#   S   bandit: shell=True, exec, hard-coded secrets, permissive file modes
+#   UP  pyupgrade: syntax the supported Pythons (3.10+) have better forms for
 target-version = "py310"
 
 [lint]
-select = ["E9", "F"]
+select = ["E9", "F", "B", "S", "UP"]
+
+[lint.per-file-ignores]
+# Tests assert, run the bridge in a subprocess with fixed arguments, and hold
+# made-up credentials for the fake ZIA and Falcon.
+"tests/**" = ["S101", "S103", "S105", "S107", "S603"]
+# The mutation runner loads the mutant lists with exec and runs pytest in a subprocess.
+"scripts/mutation/**" = ["S102", "S603"]
