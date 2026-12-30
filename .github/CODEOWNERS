@@ -1,0 +1,11 @@
+# Code owners for pull request review assignment.
+#
+# No branch protection rule requires their review yet: with one maintainer,
+# a required-review rule would either block every PR (self-approval isn't
+# allowed) or have to be bypassed by enforce_admins, which defeats the
+# point. This file exists so GitHub auto-requests review and shows
+# ownership once a second maintainer joins, without blocking anything
+# before that. Add the required-review rule to branch protection on main
+# when there's someone else to actually review.
+
+* @rohan-zscaler
