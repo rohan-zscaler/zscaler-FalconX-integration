@@ -56,6 +56,47 @@ jobs:
       - name: Audit the pinned dependencies
         run: pip-audit -r requirements.txt -r requirements-dev.txt --strict --progress-spinner off
 
+  smoke:
+    name: smoke (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported version and the newest.
+        python-version: ["3.10", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      # A customer's install: a fresh venv with requirements.txt only (none of the
+      # test packages), started as README.md says. --help and --version exit before
+      # the bridge's modules load. The run without a config.ini loads them all
+      # (requests, falconpy) and must stop with a message, not a traceback, before
+      # anything signs in anywhere. The tests cover the same paths, but with
+      # requirements-dev.txt installed; this is the install a customer gets.
+      - name: Install and start the bridge as the README says
+        run: |
+          python -m venv venv
+          venv/bin/python -m pip install --quiet -r requirements.txt
+          venv/bin/python intelbridge --help
+          expected="Intel Bridge $(sed -n 's/^__version__ = "\(.*\)"$/\1/p' intelbridge/util/version.py)"
+          actual="$(venv/bin/python intelbridge --version)"
+          test "$actual" = "$expected" || { echo "::error::--version printed '$actual', expected '$expected'"; exit 1; }
+          mkdir empty
+          cd empty
+          status=0
+          ../venv/bin/python "$GITHUB_WORKSPACE/intelbridge" --preflight 2>stderr.txt || status=$?
+          cat stderr.txt
+          test "$status" -eq 1 || { echo "::error::exit status $status without a config.ini, expected 1"; exit 1; }
+          grep -q "config.ini has no 'CROWDSTRIKE' section" stderr.txt || { echo "::error::no clear message about the missing config.ini"; exit 1; }
+          ! grep -q Traceback stderr.txt || { echo "::error::a traceback where a message was expected"; exit 1; }
+
   pytest:
     name: pytest (Python ${{ matrix.python-version }}${{ matrix.suffix }})
     runs-on: ${{ matrix.os }}

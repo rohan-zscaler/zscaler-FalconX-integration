@@ -117,7 +117,7 @@ With Python 3.10+ installed, from the directory that holds `config.ini`:
 ```bash
 python3 intelbridge
 ```
-Before the first run, `--preflight` checks that the credentials and permissions work, and `--dry-run` shows what the run would change. Neither writes to ZIA or activates anything. Run them as the user the bridge runs as (for example `sudo -u intelbridge python3 intelbridge --preflight`): whichever runs first creates `logs/` and `state/`, readable only by its own user.
+`python3 intelbridge --version` prints the installed version (the release's tag, without the `v`). Before the first run, `--preflight` checks that the credentials and permissions work, and `--dry-run` shows what the run would change. Neither writes to ZIA or activates anything. Run them as the user the bridge runs as (for example `sudo -u intelbridge python3 intelbridge --preflight`): whichever runs first creates `logs/` and `state/`, readable only by its own user.
 
 ## Preflight
 ```bash
