@@ -177,6 +177,9 @@ WHOLE_NUMBER = "must be a whole number, digits only (10000, not 10,000)"
     (lambda c: c.replace("limit=2500\n", f"limit=2500 # {SECRET}\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
     (lambda c: c.replace("limit=2500\n", "limit=10,000\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
     (lambda c: c.replace("limit=2500\n", "limit=\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
+    # int() itself accepts a leading sign and underscore digit grouping; whole_number() must not.
+    (lambda c: c.replace("limit=2500\n", "limit=-5\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
+    (lambda c: c.replace("limit=2500\n", "limit=1_000\n"), f"config.ini [CROWDSTRIKE] limit {WHOLE_NUMBER}"),
     (lambda c: c.replace("disable_loop=1\n", f"disable_loop={SECRET}\n"), f"config.ini [CHRON] disable_loop {WHOLE_NUMBER}"),
     (lambda c: c.replace("log_indicators=0\n", f"log_indicators={SECRET}\n"),
      f"config.ini [LOG] log_indicators {WHOLE_NUMBER}"),
@@ -187,7 +190,8 @@ WHOLE_NUMBER = "must be a whole number, digits only (10000, not 10,000)"
     (lambda c: c.replace("secret=test-secret\n", f"secret=test-\xff{SECRET}\n"),
      "Can't start: config.ini isn't utf-8 text (byte 46): save it as UTF-8"),
 ], ids=["token_url credentials", "token_url query", "NFKC host", "limit with a comment", "limit with a comma",
-        "blank limit", "disable_loop", "log_indicators", "type", "auth_method", "HTTP setting", "not UTF-8"])
+        "blank limit", "negative limit", "underscore-grouped limit", "disable_loop", "log_indicators", "type",
+        "auth_method", "HTTP setting", "not UTF-8"])
 def test_a_bad_setting_is_named_and_its_value_never_logged(tmp_path, workdir, change, expect):
     config = change((workdir / "config.ini").read_text())
     if "\xff" in config:
